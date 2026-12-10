@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -33,6 +34,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.elevatorvision.kijun.KijunDownloadProgress
 import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import com.example.elevatorvision.update.AppUpdateControl
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +47,7 @@ import java.util.Locale
 enum class KijunStatus(val text: String) {
     LATEST("검사기준 저장본 최신"),
     SAVED("검사기준 저장본 있음"),
+    PARTIAL("저장본 일부만 있음"),
     NONE("검사기준 저장본 없음"),
     UPDATING("저장본 업데이트 중")
 }
@@ -52,6 +55,7 @@ enum class KijunStatus(val text: String) {
 @Composable
 fun HomeScreen(
     kijunStatus: KijunStatus,
+    kijunProgress: KijunDownloadProgress? = null,
     onToggleTheme: () -> Unit,
     onUpdateKijun: () -> Unit,
     onStartLive: () -> Unit,
@@ -67,11 +71,17 @@ fun HomeScreen(
     val fmt = remember { SimpleDateFormat("M월 d일 (E) HH:mm", Locale.KOREA) }
     val statusColor = when (kijunStatus) {
         KijunStatus.LATEST -> colors.green
-        KijunStatus.NONE -> colors.orange
+        KijunStatus.PARTIAL, KijunStatus.NONE -> colors.orange
         KijunStatus.SAVED, KijunStatus.UPDATING -> colors.blue
     }
     val latestInLightTheme = colors.light && kijunStatus == KijunStatus.LATEST
     val nextTheme = if (colors.light) "다크 모드" else "라이트 모드"
+    val updating = kijunStatus == KijunStatus.UPDATING
+    val statusBadgeText = when {
+        updating && kijunProgress != null && kijunProgress.total > 0 -> "업데이트 ${kijunProgress.percent}%"
+        updating -> "저장본 확인 중"
+        else -> kijunStatus.text
+    }
 
     // 화면이 작으면 스크롤, 크면 아래 꼬리말이 화면 맨 아래에 붙는다
     BoxWithConstraints(
@@ -108,7 +118,6 @@ fun HomeScreen(
                         Text("ElevatorVision", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
                         Text("한국승강기안전공단", color = colors.textSecondary, fontSize = 12.sp)
                     }
-                    val updating = kijunStatus == KijunStatus.UPDATING
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
@@ -139,7 +148,7 @@ fun HomeScreen(
                             )
                         }
                         Spacer(Modifier.width(6.dp))
-                        Text(kijunStatus.text, color = if (latestInLightTheme) statusColor else colors.textMuted, fontSize = 12.sp)
+                        Text(statusBadgeText, color = if (latestInLightTheme) statusColor else colors.textMuted, fontSize = 12.sp)
                     }
                 }
 
@@ -247,7 +256,40 @@ fun HomeScreen(
                         Spacer(Modifier.width(16.dp))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("검사기준 검색", color = colors.textPrimary, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
-                            Text("검사기준 통합검색 사이트를 엽니다.", color = colors.textSecondary, fontSize = 13.sp)
+                            val searchSubtitle = when {
+                                updating && kijunProgress != null && kijunProgress.total > 0 ->
+                                    "오프라인 기준·그림 받는 중 · ${kijunProgress.completed} / ${kijunProgress.total} (${kijunProgress.percent}%)"
+                                updating ->
+                                    "최신 검사기준 목록을 확인하는 중입니다..."
+                                kijunStatus == KijunStatus.PARTIAL ->
+                                    "본문만 저장됨 · 위 버튼을 눌러 그림까지 받으세요."
+                                else ->
+                                    "검사기준 통합검색 사이트를 엽니다."
+                            }
+                            Text(searchSubtitle, color = colors.textSecondary, fontSize = 13.sp)
+                            if (updating) {
+                                Spacer(Modifier.height(2.dp))
+                                if (kijunProgress != null && kijunProgress.total > 0) {
+                                    LinearProgressIndicator(
+                                        progress = { kijunProgress.fraction },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(999.dp)),
+                                        color = colors.blue,
+                                        trackColor = colors.outline
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(999.dp)),
+                                        color = colors.blue,
+                                        trackColor = colors.outline
+                                    )
+                                }
+                            }
                         }
                         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.textSecondary)
                     }

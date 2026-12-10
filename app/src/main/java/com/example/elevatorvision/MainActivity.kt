@@ -13,8 +13,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
 import com.example.elevatorvision.kijun.KijunClassMap
+import com.example.elevatorvision.kijun.KijunDownloadProgress
 import com.example.elevatorvision.kijun.KijunSiteCache
 import com.example.elevatorvision.ui.theme.ElevatorVisionTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 
@@ -68,9 +70,14 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
 
     val cache = remember { KijunSiteCache(appContext) }
     val scope = rememberCoroutineScope()
-    var kijunStatus by remember {
-        mutableStateOf(if (cache.hasIndex()) KijunStatus.SAVED else KijunStatus.NONE)
+    fun idleKijunStatus(): KijunStatus = when {
+        cache.hasCompleteOfflineCopy() -> KijunStatus.SAVED
+        cache.hasIndex() -> KijunStatus.PARTIAL
+        else -> KijunStatus.NONE
     }
+    var kijunStatus by remember { mutableStateOf(idleKijunStatus()) }
+    val progressFlow = remember { MutableStateFlow<KijunDownloadProgress?>(null) }
+    val kijunProgress by progressFlow.collectAsState()
 
     suspend fun updateOfflineCopy(manual: Boolean) {
         if (kijunStatus == KijunStatus.UPDATING) return
@@ -79,14 +86,15 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
             return
         }
         kijunStatus = KijunStatus.UPDATING
-        val fresh = cache.prefetchAll(manual)
-        kijunStatus = when {
-            fresh -> KijunStatus.LATEST
-            cache.hasIndex() -> KijunStatus.SAVED
-            else -> KijunStatus.NONE
+        progressFlow.value = null
+        val fresh = try {
+            cache.prefetchAll(manual) { progressFlow.value = it }
+        } finally {
+            progressFlow.value = null
         }
+        kijunStatus = if (fresh) KijunStatus.LATEST else idleKijunStatus()
         if (manual) {
-            val message = if (fresh) "오프라인 저장본을 업데이트했습니다."
+            val message = if (fresh) "오프라인 검사기준과 그림을 모두 저장했습니다."
             else "오프라인 저장본을 다 받지 못했습니다. 다시 시도해 주세요."
             Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
         }
@@ -96,11 +104,18 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
         if (cache.canAutoUpdate()) updateOfflineCopy(manual = false)
     }
 
+    LaunchedEffect(stack.last()) {
+        if (stack.last() == Screen.Home && kijunStatus == KijunStatus.NONE) {
+            kijunStatus = idleKijunStatus()
+        }
+    }
+
     BackHandler(enabled = stack.size > 1) { pop() }
 
     when (val s = stack.last()) {
         Screen.Home -> HomeScreen(
             kijunStatus = kijunStatus,
+            kijunProgress = kijunProgress,
             onToggleTheme = onToggleTheme,
             onUpdateKijun = { scope.launch { updateOfflineCopy(manual = true) } },
             onStartLive = { push(Screen.Camera) },

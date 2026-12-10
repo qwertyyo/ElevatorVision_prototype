@@ -83,7 +83,10 @@ fun KijunSheet(
             if (!entry?.clauses.isNullOrEmpty()) {
                 InfoChip("근거 " + entry!!.clauses.joinToString(" · ") { it.num })
             }
-            if (!online) InfoChip("오프라인 저장본", background = colors.offlineBg, color = colors.offlineFg)
+            if (!online) {
+                val offlineLabel = if (cache.hasCompleteOfflineCopy()) "오프라인 저장본" else "오프라인 저장본(그림 미포함)"
+                InfoChip(offlineLabel, background = colors.offlineBg, color = colors.offlineFg)
+            }
         }
 
         if (siblings.size > 1) {
