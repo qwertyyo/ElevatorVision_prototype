@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,11 +32,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.elevatorvision.BuildConfig
 import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private enum class UpdatePhase { CHECKING, DOWNLOADING, INSTALLING }
+
+// Tracks the latest versionCode already shown in the startup dialog during this app process
+// so navigating back to HomeScreen does not re-open the same prompt repeatedly.
+private var startupPromptedVersionCode: Long? = null
+
+internal fun shouldShowStartupUpdateDialog(
+    release: AppRelease?,
+    promptedVersionCode: Long?,
+    isBusy: Boolean
+): Boolean = release != null && !isBusy && promptedVersionCode != release.versionCode
 
 @Composable
 internal fun AppUpdateControl(modifier: Modifier = Modifier) {
@@ -44,6 +56,7 @@ internal fun AppUpdateControl(modifier: Modifier = Modifier) {
     val updater = remember(context) { GitHubAppUpdate(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var available by remember { mutableStateOf<AppRelease?>(null) }
+    var startupDialogRelease by remember { mutableStateOf<AppRelease?>(null) }
     var phase by remember { mutableStateOf<UpdatePhase?>(null) }
     var progress by remember { mutableFloatStateOf(0f) }
     val outcome by updateInstallOutcome.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
@@ -90,10 +103,25 @@ internal fun AppUpdateControl(modifier: Modifier = Modifier) {
         }
     }
 
+    fun startUpdate() {
+        scope.launch {
+            update {
+                installerPermission.launch(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                )
+            }
+        }
+    }
+
     LaunchedEffect(updater) {
         try {
             val release = updater.check()
-            if (phase == null) available = release
+            if (phase == null) {
+                available = release
+                if (shouldShowStartupUpdateDialog(release, startupPromptedVersionCode, isBusy = false)) {
+                    startupDialogRelease = release
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -136,15 +164,7 @@ internal fun AppUpdateControl(modifier: Modifier = Modifier) {
             )
             TextButton(
                 enabled = phase == null,
-                onClick = {
-                    scope.launch {
-                        update {
-                            installerPermission.launch(
-                                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
-                            )
-                        }
-                    }
-                }
+                onClick = { startUpdate() }
             ) {
                 val label = when (phase) {
                     UpdatePhase.CHECKING -> "버전 확인 중"
@@ -158,5 +178,38 @@ internal fun AppUpdateControl(modifier: Modifier = Modifier) {
         if (phase == UpdatePhase.DOWNLOADING) {
             LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
         }
+    }
+
+    startupDialogRelease?.let { release ->
+        fun dismissDialog() {
+            startupPromptedVersionCode = release.versionCode
+            startupDialogRelease = null
+        }
+
+        val body = buildString {
+            append("현재 앱은 최신 버전이 아닙니다.\n")
+            append("현재 빌드 ${BuildConfig.VERSION_CODE} → 최신 빌드 ${release.versionCode}")
+            if (release.notes.isNotBlank()) {
+                append("\n\n변경 내용: ${release.notes}")
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { dismissDialog() },
+            title = { Text("새 버전이 있습니다") },
+            text = { Text(body) },
+            confirmButton = {
+                TextButton(onClick = {
+                    dismissDialog()
+                    startUpdate()
+                }) {
+                    Text("지금 업데이트", color = colors.blueText, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { dismissDialog() }) {
+                    Text("나중에")
+                }
+            }
+        )
     }
 }
