@@ -1344,6 +1344,20 @@
     }
    ],
    "deleted": false
+  },
+  {
+   "id": 77,
+   "key": "emergency_light",
+   "name_ko": "카 상부 비상등",
+   "location": "카 상부",
+   "query": "비상등",
+   "aliases": [
+    "비상등",
+    "비상조명등",
+    "카 상부 비상등"
+   ],
+   "clauses": [],
+   "deleted": false
   }
  ],
  "legacy": {

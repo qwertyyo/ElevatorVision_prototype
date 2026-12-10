@@ -14,23 +14,24 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import com.example.elevatorvision.kijun.KijunClassMap
 import com.example.elevatorvision.kijun.KijunSiteCache
-import com.example.elevatorvision.ui.theme.BackgroundDark
 import com.example.elevatorvision.ui.theme.DetectionAccent
-import com.example.elevatorvision.ui.theme.OfflineBg
-import com.example.elevatorvision.ui.theme.OfflineFg
-import com.example.elevatorvision.ui.theme.TextSecondary
+import com.example.elevatorvision.ui.theme.ElevatorColors
 import org.json.JSONObject
 
 /**
@@ -52,6 +53,7 @@ fun KijunSheet(
     selectedSibling: Int = -1,
     onSelectSibling: (Int) -> Unit = {}
 ) {
+    val colors = LocalElevatorColors.current
     val context = LocalContext.current
     val entry = remember(className) {
         KijunClassMap.load(context)
@@ -65,7 +67,7 @@ fun KijunSheet(
         visible = true,
         onDismiss = onDismiss,
         eyebrow = eyebrow ?: "AI 인식 부품 · ${entry?.key ?: className}",
-        eyebrowColor = DetectionAccent,
+        eyebrowColor = if (colors.light) colors.blueText else DetectionAccent,
         title = entry?.nameKo ?: className,
         startExpanded = true,
         modifier = modifier
@@ -81,13 +83,13 @@ fun KijunSheet(
             if (!entry?.clauses.isNullOrEmpty()) {
                 InfoChip("근거 " + entry!!.clauses.joinToString(" · ") { it.num })
             }
-            if (!online) InfoChip("오프라인 저장본", background = OfflineBg, color = OfflineFg)
+            if (!online) InfoChip("오프라인 저장본", background = colors.offlineBg, color = colors.offlineFg)
         }
 
         if (siblings.size > 1) {
             Text(
                 "이 사진의 다른 부품",
-                color = TextSecondary,
+                color = colors.textSecondary,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
             )
@@ -113,7 +115,7 @@ fun KijunSheet(
             ) {
                 Text(
                     "인터넷에 연결된 상태에서 한 번 열어야\n오프라인에서도 볼 수 있습니다.",
-                    color = TextSecondary,
+                    color = colors.textSecondary,
                     fontSize = 14.sp,
                     textAlign = TextAlign.Center
                 )
@@ -132,8 +134,8 @@ fun KijunSheet(
 }
 
 /**
- * 통합검색 사이트 WebView. query 가 있으면 앱 안에 끼워 넣는 모양(제목줄 숨김·앱 테마)으로 그 말을 검색하고,
- * null 이면 사이트를 그대로 띄운다(검사기준 검색 화면). onWebView 로 뒤로가기용 WebView 를 넘겨준다.
+ * 통합검색 사이트에 앱의 테마를 적용한다. query가 있으면 제목줄을 숨기고 해당 부품을 검색한다.
+ * onWebView로 뒤로가기용 WebView를 넘겨준다.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -143,16 +145,16 @@ internal fun KijunWebView(
     modifier: Modifier = Modifier,
     onWebView: (WebView?) -> Unit = {}
 ) {
-    val bg = BackgroundDark.toArgb()
+    val colors by rememberUpdatedState(LocalElevatorColors.current)
+    val bg = colors.background.toArgb()
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             WebView(ctx).apply {
                 tag = query   // 지금 보여 줄 검색어. 페이지가 다 열린 뒤에도 이 값으로 검색한다
                 setBackgroundColor(bg)
-                // 끼워 넣는 모양은 페이지가 다 열린 뒤 스크립트로 꾸미므로, 그 전에 사이트 검색창·밝은 화면이
-                // 잠깐 비치지 않게 꾸밈이 끝날 때까지 감춰 둔다
-                if (query != null) visibility = View.INVISIBLE
+                // 테마와 부품 검색이 적용되기 전 사이트의 기본 화면이 잠깐 비치지 않게 한다.
+                visibility = View.INVISIBLE
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true   // 사이트가 검색어·기준일·현장용어를 localStorage에 둔다
                 webViewClient = object : WebViewClient() {
@@ -162,8 +164,8 @@ internal fun KijunWebView(
                     ): WebResourceResponse? = cache.intercept(request)
 
                     override fun onPageFinished(view: WebView, url: String) {
-                        (view.tag as String?)?.let {
-                            view.evaluateJavascript(setupScript(it)) { view.visibility = View.VISIBLE }
+                        view.evaluateJavascript(setupScript(view.tag as String?, colors)) {
+                            view.visibility = View.VISIBLE
                         }
                     }
 
@@ -179,6 +181,7 @@ internal fun KijunWebView(
             }
         },
         update = { webView ->
+            webView.setBackgroundColor(bg)
             // 시트 안에서 다른 부품을 고르면 페이지는 그대로 두고 검색어만 바꾼다
             if (query != null && webView.tag != query) {
                 webView.tag = query
@@ -193,25 +196,39 @@ internal fun KijunWebView(
     )
 }
 
-// 사이트의 앱 연동 API(window.KIJUN): 제목줄 숨김, 앱 다크 테마 색 입히기, 검색 실행.
-// 인식한 부품의 기준만 보여 주는 자리라 검색창·필터 칩·건수 줄·"↑ 검색" 버튼도 숨기고 결과 카드만 남긴다
-// (사이트는 고치지 않고 앱이 스타일만 덧붙인다).
-private fun setupScript(query: String): String = """
-    (function () {
-      var k = window.KIJUN;
-      if (!k) return;
-      k.embed({ hideHeader: true, hideSub: true });
-      if (!document.getElementById('ev-cards-only')) {
-        var st = document.createElement('style');
-        st.id = 'ev-cards-only';
-        st.textContent = 'header.top, #status, .totop { display: none !important; } main { padding-top: 0 !important; }';
-        document.head.appendChild(st);
-      }
-      k.setTheme({ theme: 'dark', bg: '#0A0E14', surface: '#141A22', fg: '#EDF1F5', muted: '#8E9BAA',
-                   line: '#2A3440', accent: '#2E9BF0', accentSoft: '#12293D' });
-      k.search(${JSONObject.quote(query)}, 20);
-    })();
-""".trimIndent()
+private fun setupScript(query: String?, colors: ElevatorColors): String {
+    fun Color.cssHex() = "#" + (toArgb() and 0xFFFFFF).toString(16).padStart(6, '0')
+
+    val theme = JSONObject()
+        .put("theme", if (colors.light) "light" else "dark")
+        .put("bg", colors.background.cssHex())
+        .put("surface", colors.surface.cssHex())
+        .put("fg", colors.textPrimary.cssHex())
+        .put("muted", colors.textSecondary.cssHex())
+        .put("line", colors.outline.cssHex())
+        .put("accent", colors.blue.cssHex())
+        .put("accentSoft", colors.blueSoft.cssHex())
+
+    val embedded = if (query == null) "" else """
+        k.embed({ hideHeader: true, hideSub: true });
+        if (!document.getElementById('ev-cards-only')) {
+          var st = document.createElement('style');
+          st.id = 'ev-cards-only';
+          st.textContent = 'header.top, #status, .totop { display: none !important; } main { padding-top: 0 !important; }';
+          document.head.appendChild(st);
+        }
+        k.search(${JSONObject.quote(query)}, 20);
+    """.trimIndent()
+
+    return """
+        (function () {
+          var k = window.KIJUN;
+          if (!k) return;
+          k.setTheme($theme);
+          $embedded
+        })();
+    """.trimIndent()
+}
 
 private fun searchScript(query: String): String =
     "window.KIJUN && window.KIJUN.search(${JSONObject.quote(query)}, 20);"

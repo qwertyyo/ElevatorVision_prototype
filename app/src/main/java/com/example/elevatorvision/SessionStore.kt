@@ -53,6 +53,7 @@ object SessionStore {
                 put("cropSize", ci.cropSize)
                 put("targetSize", ci.targetSize)
                 put("extraRotationDegrees", ci.extraRotationDegrees)
+                if (ci.fullFrame) put("fullFrame", true)
             })
         }
         val arr = JSONArray()
@@ -98,7 +99,8 @@ object SessionStore {
                     cropTop = ci.optInt("cropTop"),
                     cropSize = ci.optInt("cropSize"),
                     targetSize = ci.optInt("targetSize"),
-                    extraRotationDegrees = ci.optInt("extraRotationDegrees", 0)
+                    extraRotationDegrees = ci.optInt("extraRotationDegrees", 0),
+                    fullFrame = ci.optBoolean("fullFrame")
                 )
             }
             val arr = json.optJSONArray("detections") ?: JSONArray()

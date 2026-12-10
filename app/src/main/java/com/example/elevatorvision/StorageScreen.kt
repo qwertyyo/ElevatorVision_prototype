@@ -31,15 +31,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import com.example.elevatorvision.ui.BackCircleButton
-import com.example.elevatorvision.ui.theme.AccentCard
-import com.example.elevatorvision.ui.theme.DangerRed
-import com.example.elevatorvision.ui.theme.OutlineDark
-import com.example.elevatorvision.ui.theme.SurfaceDark
-import com.example.elevatorvision.ui.theme.SurfaceVariantDark
-import com.example.elevatorvision.ui.theme.TextMuted
-import com.example.elevatorvision.ui.theme.TextPrimary
-import com.example.elevatorvision.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -51,6 +44,7 @@ fun StorageScreen(
     onBack: () -> Unit,
     onOpenDetail: (String) -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     val context = LocalContext.current
     var newestFirst by remember { mutableStateOf(true) }
     var sessions by remember { mutableStateOf<List<SavedSession>?>(null) }
@@ -83,9 +77,9 @@ fun StorageScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             BackCircleButton(contentDescription = "뒤로", onClick = onBack)
-            Text("저장소", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
+            Text("저장소", color = colors.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
             HeaderPill(if (newestFirst) "최신순" else "오래된순", onClick = { newestFirst = !newestFirst }) {
-                Icon(Icons.Filled.SwapVert, contentDescription = null, tint = TextMuted, modifier = Modifier.size(15.dp))
+                Icon(Icons.Filled.SwapVert, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(15.dp))
             }
             HeaderPill(if (selecting) "취소" else "선택", onClick = {
                 selecting = !selecting
@@ -104,7 +98,7 @@ fun StorageScreen(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text("저장한 검사가 없습니다.", color = TextSecondary, fontSize = 15.sp)
+                Text("저장한 검사가 없습니다.", color = colors.textSecondary, fontSize = 15.sp)
             }
             else -> LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
@@ -119,7 +113,7 @@ fun StorageScreen(
                     item(key = "h_$day", span = { GridItemSpan(maxLineSpan) }) {
                         Text(
                             "$day · ${items.size}장",
-                            color = TextMuted,
+                            color = colors.textMuted,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 10.dp)
@@ -151,7 +145,7 @@ fun StorageScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp)
                     .height(52.dp),
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
+                colors = ButtonDefaults.buttonColors(containerColor = colors.danger, contentColor = Color.White)
             ) {
                 Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
@@ -173,7 +167,7 @@ fun StorageScreen(
                     selecting = false
                     picked = emptySet()
                     reloadKey++
-                }) { Text("삭제", color = DangerRed) }
+                }) { Text("삭제", color = colors.danger) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) { Text("취소") }
@@ -184,12 +178,13 @@ fun StorageScreen(
 
 @Composable
 private fun HeaderPill(text: String, onClick: () -> Unit, icon: (@Composable () -> Unit)? = null) {
+    val colors = LocalElevatorColors.current
     Row(
         modifier = Modifier
             .height(36.dp)
             .clip(RoundedCornerShape(999.dp))
-            .background(SurfaceDark)
-            .border(1.dp, OutlineDark, RoundedCornerShape(999.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.outline, RoundedCornerShape(999.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -198,7 +193,7 @@ private fun HeaderPill(text: String, onClick: () -> Unit, icon: (@Composable () 
             icon()
             Spacer(Modifier.width(4.dp))
         }
-        Text(text, color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Text(text, color = colors.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -210,21 +205,22 @@ private fun SessionCard(
     picked: Boolean,
     onClick: () -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     val thumb by produceState<Bitmap?>(initialValue = null, key1 = session.imageFile.absolutePath) {
         value = withContext(Dispatchers.IO) { SessionStore.decodeThumbnail(session.imageFile.absolutePath, 360) }
     }
     Column(
         modifier = Modifier
             .clip(RoundedCornerShape(16.dp))
-            .background(SurfaceDark)
-            .let { m -> if (picked) m.border(2.dp, AccentCard, RoundedCornerShape(16.dp)) else m }
+            .background(colors.surface)
+            .let { m -> if (picked) m.border(2.dp, colors.accentCard, RoundedCornerShape(16.dp)) else m }
             .clickable(onClick = onClick)
     ) {
         Box(
             Modifier
                 .fillMaxWidth()
                 .height(108.dp)
-                .background(SurfaceVariantDark)
+                .background(colors.surfaceVariant)
         ) {
             thumb?.let {
                 Image(it.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
@@ -240,7 +236,7 @@ private fun SessionCard(
                         .border(1.5.dp, Color.White, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (picked) Icon(Icons.Filled.CheckCircle, contentDescription = "선택됨", tint = AccentCard, modifier = Modifier.size(24.dp))
+                    if (picked) Icon(Icons.Filled.CheckCircle, contentDescription = "선택됨", tint = colors.accentCard, modifier = Modifier.size(24.dp))
                 }
             }
         }
@@ -249,10 +245,10 @@ private fun SessionCard(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row {
-                Text(time, color = TextSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                Text("부품 ${session.detections.size}건", color = TextSecondary, fontSize = 12.sp)
+                Text(time, color = colors.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Text("부품 ${session.detections.size}건", color = colors.textSecondary, fontSize = 12.sp)
             }
-            Text(partsSummary(session.detections), color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, lineHeight = 19.sp, maxLines = 2)
+            Text(partsSummary(session.detections), color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, lineHeight = 19.sp, maxLines = 2)
         }
     }
 }
@@ -264,6 +260,7 @@ fun StorageDetailScreen(
     sessionId: String,
     onBack: () -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     val context = LocalContext.current
     var detail by remember { mutableStateOf<SavedSession?>(null) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -294,7 +291,7 @@ fun StorageDetailScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("기록을 불러오지 못했습니다.", color = TextPrimary)
+            Text("기록을 불러오지 못했습니다.", color = colors.textPrimary)
             Spacer(Modifier.height(12.dp))
             Button(onClick = onBack) { Text("뒤로") }
         }
@@ -310,25 +307,25 @@ fun StorageDetailScreen(
                 modifier = Modifier
                     .height(44.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color.White.copy(alpha = 0.12f))
+                    .background(colors.cameraButton)
                     .clickable(onClick = onBack)
                     .padding(start = 10.dp, end = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = null, tint = Color.White)
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = null, tint = if (colors.light) colors.textPrimary else Color.White)
                 Spacer(Modifier.width(4.dp))
-                Text("저장소", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text("저장소", color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
             }
             Spacer(Modifier.width(12.dp))
-            Text(fmt.format(Date(d.timestamp)), color = TextMuted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Text(fmt.format(Date(d.timestamp)), color = colors.textMuted, fontSize = 13.sp, modifier = Modifier.weight(1f))
             IconButton(
                 onClick = { confirmDelete = true },
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
+                    .background(colors.cameraButton)
             ) {
-                Icon(Icons.Filled.Delete, contentDescription = "이 기록 삭제", tint = DangerRed)
+                Icon(Icons.Filled.Delete, contentDescription = "이 기록 삭제", tint = colors.danger)
             }
         }
     )
@@ -347,7 +344,7 @@ fun StorageDetailScreen(
                     } else {
                         Toast.makeText(context, "삭제하지 못했습니다", Toast.LENGTH_SHORT).show()
                     }
-                }) { Text("삭제", color = DangerRed) }
+                }) { Text("삭제", color = colors.danger) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) { Text("취소") }

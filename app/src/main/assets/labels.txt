@@ -75,3 +75,4 @@ ventilation
 tactile_block
 tension_weight
 toe_board
+emergency_light

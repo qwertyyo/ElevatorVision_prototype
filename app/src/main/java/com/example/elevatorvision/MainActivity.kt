@@ -1,10 +1,12 @@
 package com.example.elevatorvision
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -13,26 +15,31 @@ import androidx.core.view.WindowCompat
 import com.example.elevatorvision.kijun.KijunClassMap
 import com.example.elevatorvision.kijun.KijunSiteCache
 import com.example.elevatorvision.ui.theme.ElevatorVisionTheme
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 다크 테마 전용 앱이므로 상태바/내비게이션바 아이콘을 항상 밝은 색으로 고정
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
+        val preferences = getPreferences(MODE_PRIVATE)
+        val systemBars = WindowCompat.getInsetsController(window, window.decorView)
         // 카메라 프리뷰 등 콘텐츠가 상태바/내비게이션바 뒤까지 완전히 채워지도록 엣지투엣지 활성화
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
         setContent {
-            ElevatorVisionTheme {
-                Surface(Modifier.fillMaxSize()) {
-                    AppRoot()
+            var lightTheme by remember { mutableStateOf(preferences.getBoolean("light_theme", false)) }
+            SideEffect {
+                systemBars.isAppearanceLightStatusBars = lightTheme
+                systemBars.isAppearanceLightNavigationBars = lightTheme
+            }
+            ElevatorVisionTheme(light = lightTheme) {
+                val scheme = MaterialTheme.colorScheme
+                Surface(Modifier.fillMaxSize(), color = if (lightTheme) scheme.background else scheme.surface) {
+                    AppRoot(onToggleTheme = {
+                        lightTheme = !lightTheme
+                        preferences.edit().putBoolean("light_theme", lightTheme).apply()
+                    })
                 }
             }
         }
@@ -50,7 +57,7 @@ private sealed class Screen {
 }
 
 @Composable
-private fun AppRoot() {
+private fun AppRoot(onToggleTheme: () -> Unit) {
     // 저장소는 첫 화면에서도, 촬영 화면에서도 들어가므로 뒤로가기는 들어온 순서대로 되돌린다
     var stack by remember { mutableStateOf(listOf<Screen>(Screen.Home)) }
     fun push(s: Screen) { stack = stack + s }
@@ -59,19 +66,34 @@ private fun AppRoot() {
     val appContext = LocalContext.current.applicationContext
     remember { KijunClassMap.load(appContext) }
 
-    // 검사기준 통합검색 오프라인 저장본: 앱을 켤 때 Wi-Fi면 사이트 본문·그림을 미리 받아 둔다
-    // (모바일 데이터에서는 받지 않고, 열어 본 화면만 그때그때 저장된다)
     val cache = remember { KijunSiteCache(appContext) }
+    val scope = rememberCoroutineScope()
     var kijunStatus by remember {
         mutableStateOf(if (cache.hasIndex()) KijunStatus.SAVED else KijunStatus.NONE)
     }
-    LaunchedEffect(Unit) {
-        val fresh = withContext(Dispatchers.IO) { cache.prefetchAll() }
+
+    suspend fun updateOfflineCopy(manual: Boolean) {
+        if (kijunStatus == KijunStatus.UPDATING) return
+        if (!cache.isOnline()) {
+            if (manual) Toast.makeText(appContext, "인터넷 연결 후 다시 시도해 주세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        kijunStatus = KijunStatus.UPDATING
+        val fresh = cache.prefetchAll(manual)
         kijunStatus = when {
             fresh -> KijunStatus.LATEST
             cache.hasIndex() -> KijunStatus.SAVED
             else -> KijunStatus.NONE
         }
+        if (manual) {
+            val message = if (fresh) "오프라인 저장본을 업데이트했습니다."
+            else "오프라인 저장본을 다 받지 못했습니다. 다시 시도해 주세요."
+            Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(cache) {
+        if (cache.canAutoUpdate()) updateOfflineCopy(manual = false)
     }
 
     BackHandler(enabled = stack.size > 1) { pop() }
@@ -79,6 +101,8 @@ private fun AppRoot() {
     when (val s = stack.last()) {
         Screen.Home -> HomeScreen(
             kijunStatus = kijunStatus,
+            onToggleTheme = onToggleTheme,
+            onUpdateKijun = { scope.launch { updateOfflineCopy(manual = true) } },
             onStartLive = { push(Screen.Camera) },
             onOpenSearch = { push(Screen.Search) },
             onOpenStorage = { push(Screen.Storage) },

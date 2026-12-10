@@ -13,7 +13,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -25,19 +29,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.elevatorvision.ui.theme.AccentCard
-import com.example.elevatorvision.ui.theme.BrandBlue
-import com.example.elevatorvision.ui.theme.BrandGreen
-import com.example.elevatorvision.ui.theme.BrandOrange
-import com.example.elevatorvision.ui.theme.OutlineDark
-import com.example.elevatorvision.ui.theme.SurfaceDark
-import com.example.elevatorvision.ui.theme.SurfaceVariantDark
-import com.example.elevatorvision.ui.theme.TextMuted
-import com.example.elevatorvision.ui.theme.TextPrimary
-import com.example.elevatorvision.ui.theme.TextSecondary
+import com.example.elevatorvision.ui.theme.LocalElevatorColors
+import com.example.elevatorvision.update.AppUpdateControl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -45,25 +42,36 @@ import java.util.Date
 import java.util.Locale
 
 /** 검사기준 오프라인 저장본 상태 (첫 화면 오른쪽 위 배지) */
-enum class KijunStatus(val text: String, val dot: Color) {
-    LATEST("검사기준 저장본 최신", BrandGreen),
-    SAVED("검사기준 저장본 있음", BrandBlue),
-    NONE("검사기준 저장본 없음", BrandOrange)
+enum class KijunStatus(val text: String) {
+    LATEST("검사기준 저장본 최신"),
+    SAVED("검사기준 저장본 있음"),
+    NONE("검사기준 저장본 없음"),
+    UPDATING("저장본 업데이트 중")
 }
 
 @Composable
 fun HomeScreen(
     kijunStatus: KijunStatus,
+    onToggleTheme: () -> Unit,
+    onUpdateKijun: () -> Unit,
     onStartLive: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenStorage: () -> Unit,
     onOpenSession: (String) -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     val context = LocalContext.current
     val recent by produceState<List<SavedSession>>(initialValue = emptyList()) {
         value = withContext(Dispatchers.IO) { SessionStore.loadAll(context).take(2) }
     }
     val fmt = remember { SimpleDateFormat("M월 d일 (E) HH:mm", Locale.KOREA) }
+    val statusColor = when (kijunStatus) {
+        KijunStatus.LATEST -> colors.green
+        KijunStatus.NONE -> colors.orange
+        KijunStatus.SAVED, KijunStatus.UPDATING -> colors.blue
+    }
+    val latestInLightTheme = colors.light && kijunStatus == KijunStatus.LATEST
+    val nextTheme = if (colors.light) "다크 모드" else "라이트 모드"
 
     // 화면이 작으면 스크롤, 크면 아래 꼬리말이 화면 맨 아래에 붙는다
     BoxWithConstraints(
@@ -85,8 +93,8 @@ fun HomeScreen(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(SurfaceDark)
-                            .border(1.dp, OutlineDark, RoundedCornerShape(12.dp)),
+                            .background(colors.surface)
+                            .border(1.dp, colors.outline, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Image(
@@ -97,31 +105,77 @@ fun HomeScreen(
                     }
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("ElevatorVision", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
-                        Text("한국승강기안전공단", color = TextSecondary, fontSize = 12.sp)
+                        Text("ElevatorVision", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("한국승강기안전공단", color = colors.textSecondary, fontSize = 12.sp)
                     }
+                    val updating = kijunStatus == KijunStatus.UPDATING
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(SurfaceDark)
-                            .border(1.dp, OutlineDark, RoundedCornerShape(999.dp))
+                            .background(if (latestInLightTheme) colors.greenSoft else colors.surface)
+                            .border(1.dp, if (latestInLightTheme) colors.greenSoft else colors.outline, RoundedCornerShape(999.dp))
+                            .clickable(
+                                enabled = !updating,
+                                onClickLabel = "오프라인 저장본 업데이트",
+                                role = Role.Button,
+                                onClick = onUpdateKijun
+                            )
+                            .heightIn(min = 44.dp)
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(kijunStatus.dot)
-                        )
+                        if (updating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                color = statusColor,
+                                strokeWidth = 1.5.dp
+                            )
+                        } else {
+                            Icon(
+                                Icons.Filled.Refresh,
+                                contentDescription = null,
+                                tint = statusColor,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                         Spacer(Modifier.width(6.dp))
-                        Text(kijunStatus.text, color = TextMuted, fontSize = 12.sp)
+                        Text(kijunStatus.text, color = if (latestInLightTheme) statusColor else colors.textMuted, fontSize = 12.sp)
                     }
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("무엇을 하시겠어요?", color = TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
-                    Text("인터넷이 없는 현장에서도 그대로 쓸 수 있습니다.", color = TextSecondary, fontSize = 14.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "무엇을 하시겠어요?",
+                            modifier = Modifier.weight(1f),
+                            color = colors.textPrimary,
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.blueSoft)
+                                .clickable(role = Role.Button, onClick = onToggleTheme)
+                                .padding(horizontal = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                if (colors.light) Icons.Filled.DarkMode else Icons.Filled.LightMode,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                                tint = colors.blueText
+                            )
+                            Text(nextTheme, color = colors.blueText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    Text("인터넷이 없는 현장에서도 그대로 쓸 수 있습니다.", color = colors.textSecondary, fontSize = 14.sp)
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -131,7 +185,7 @@ fun HomeScreen(
                             .fillMaxWidth()
                             .heightIn(min = 196.dp)
                             .clip(RoundedCornerShape(22.dp))
-                            .background(AccentCard)
+                            .background(colors.accentCard)
                             .clickable(onClick = onStartLive)
                             .padding(22.dp),
                         verticalArrangement = Arrangement.SpaceBetween
@@ -175,8 +229,8 @@ fun HomeScreen(
                             .fillMaxWidth()
                             .heightIn(min = 104.dp)
                             .clip(RoundedCornerShape(22.dp))
-                            .background(SurfaceDark)
-                            .border(1.dp, OutlineDark, RoundedCornerShape(22.dp))
+                            .background(colors.surface)
+                            .border(1.dp, colors.outline, RoundedCornerShape(22.dp))
                             .clickable(onClick = onOpenSearch)
                             .padding(horizontal = 22.dp, vertical = 20.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -185,27 +239,27 @@ fun HomeScreen(
                             modifier = Modifier
                                 .size(52.dp)
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(SurfaceVariantDark),
+                                .background(if (colors.light) colors.offlineBg else colors.surfaceVariant),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Filled.Search, contentDescription = null, tint = BrandOrange, modifier = Modifier.size(26.dp))
+                            Icon(Icons.Filled.Search, contentDescription = null, tint = colors.orange, modifier = Modifier.size(26.dp))
                         }
                         Spacer(Modifier.width(16.dp))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("검사기준 검색", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
-                            Text("검사기준 통합검색 사이트를 엽니다.", color = TextSecondary, fontSize = 13.sp)
+                            Text("검사기준 검색", color = colors.textPrimary, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("검사기준 통합검색 사이트를 엽니다.", color = colors.textSecondary, fontSize = 13.sp)
                         }
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary)
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.textSecondary)
                     }
                 }
 
                 // 최근 저장한 검사
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("최근 저장한 검사", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        Text("최근 저장한 검사", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                         Text(
                             "저장소 전체 보기",
-                            color = Color(0xFF7CC4FA),
+                            color = colors.blueText,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier
@@ -217,13 +271,13 @@ fun HomeScreen(
                     if (recent.isEmpty()) {
                         Text(
                             "아직 저장한 검사가 없습니다. 부품 인식 화면에서 촬영한 뒤 저장하면 여기에 보입니다.",
-                            color = TextSecondary,
+                            color = colors.textSecondary,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(SurfaceDark)
+                                .background(colors.surface)
                                 .padding(14.dp)
                         )
                     }
@@ -235,7 +289,7 @@ fun HomeScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(SurfaceDark)
+                                .background(colors.surface)
                                 .clickable { onOpenSession(s.id) }
                                 .padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -244,7 +298,7 @@ fun HomeScreen(
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(SurfaceVariantDark)
+                                    .background(colors.surfaceVariant)
                             ) {
                                 thumb?.let {
                                     Image(it.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
@@ -252,20 +306,23 @@ fun HomeScreen(
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(partsSummary(s.detections), color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                                Text("${fmt.format(Date(s.timestamp))} · 부품 ${s.detections.size}건", color = TextSecondary, fontSize = 12.sp)
+                                Text(partsSummary(s.detections), color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text("${fmt.format(Date(s.timestamp))} · 부품 ${s.detections.size}건", color = colors.textSecondary, fontSize = 12.sp)
                             }
                         }
                     }
                 }
             }
-            Row(
+            Column(
                 Modifier
                     .fillMaxWidth()
                     .padding(top = 28.dp)
             ) {
-                Text("KoELSA · Korea Elevator Safety Agency", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                Text("v${BuildConfig.VERSION_NAME}", color = TextSecondary, fontSize = 12.sp)
+                AppUpdateControl(Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth()) {
+                    Text("KoELSA · Korea Elevator Safety Agency", color = colors.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    Text("v${BuildConfig.VERSION_NAME}", color = colors.textSecondary, fontSize = 12.sp)
+                }
             }
         }
     }

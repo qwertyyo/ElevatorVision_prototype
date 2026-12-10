@@ -1,11 +1,14 @@
 package com.example.elevatorvision
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Rect
+import android.graphics.Paint
+import android.graphics.RectF
 import androidx.camera.core.ImageProxy
 
-// ✅ 모델 입력을 만들 때 "어디를 크롭했는지" 정보까지 같이 들고 다니기 위한 구조체
+// Keeps the model-to-photo mapping for both existing cropped records and new full frames.
 data class CenterCropInfo(
     val srcW: Int,
     val srcH: Int,
@@ -16,44 +19,79 @@ data class CenterCropInfo(
     // 화면은 세로로 고정돼 있지만 폰을 물리적으로 기울여 들었을 때, 모델 입력만 별도로
     // 더 돌려준 각도(0/90/180/270). 화면 좌표계는 안 건드리므로 박스/라벨을 화면에
     // 그릴 때 이 각도를 참고해서 보정해야 한다.
-    val extraRotationDegrees: Int = 0
-)
+    val extraRotationDegrees: Int = 0,
+    val fullFrame: Boolean = false
+) {
+    private val frameToModelScale get() = targetSize.toFloat() / cropSize
+
+    fun modelContentBounds(rotated: Boolean = false): RectF {
+        val width = srcW * frameToModelScale
+        val height = srcH * frameToModelScale
+        val left = (targetSize - width) / 2f
+        val top = (targetSize - height) / 2f
+        val bounds = RectF(left, top, left + width, top + height)
+        if (rotated) rotationMatrix(extraRotationDegrees).mapRect(bounds)
+        return bounds
+    }
+
+    fun modelToFrame(rect: RectF): RectF {
+        val result = RectF(rect)
+        rotationMatrix(-extraRotationDegrees).mapRect(result)
+        if (fullFrame) {
+            val content = modelContentBounds()
+            result.offset(-content.left, -content.top)
+        }
+        val scale = cropSize.toFloat() / targetSize
+        result.set(
+            result.left * scale + cropLeft,
+            result.top * scale + cropTop,
+            result.right * scale + cropLeft,
+            result.bottom * scale + cropTop
+        )
+        return result
+    }
+
+    private fun rotationMatrix(degrees: Int) = Matrix().apply {
+        val half = targetSize / 2f
+        setRotate(degrees.toFloat(), half, half)
+    }
+}
 
 data class ModelPrep(
-    val input: Bitmap,          // 640x640 (모델 입력)
-    val cropInfo: CenterCropInfo // 원본(회전 후)에서 어디를 크롭했는지
+    val input: Bitmap,          // targetSize x targetSize (모델 입력)
+    val cropInfo: CenterCropInfo // 모델 좌표를 원본 영상 좌표로 되돌리는 데 사용
 )
 
 object ImageUtils {
+    private val resizePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    fun prepareModelInputFullFrame(frame: Bitmap, targetSize: Int, rotationDegrees: Int): ModelPrep {
+        val info = CenterCropInfo(
+            srcW = frame.width,
+            srcH = frame.height,
+            cropLeft = 0,
+            cropTop = 0,
+            cropSize = maxOf(frame.width, frame.height),
+            targetSize = targetSize,
+            extraRotationDegrees = rotationDegrees,
+            fullFrame = true
+        )
+        val input = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+        val half = targetSize / 2f
+        Canvas(input).apply {
+            drawColor(Color.rgb(114, 114, 114))
+            rotate(rotationDegrees.toFloat(), half, half)
+            drawBitmap(frame, null, info.modelContentBounds(), resizePaint)
+        }
+        return ModelPrep(input, info)
+    }
 
     fun imageProxyToBitmap(image: ImageProxy): Bitmap {
-        val yBuffer = image.planes[0].buffer
-        val uBuffer = image.planes[1].buffer
-        val vBuffer = image.planes[2].buffer
-
-        val ySize = yBuffer.remaining()
-        val uSize = uBuffer.remaining()
-        val vSize = vBuffer.remaining()
-
-        val nv21 = ByteArray(ySize + uSize + vSize)
-
-        yBuffer.get(nv21, 0, ySize)
-        vBuffer.get(nv21, ySize, vSize)
-        uBuffer.get(nv21, ySize + vSize, uSize)
-
-        val yuvImage = android.graphics.YuvImage(
-            nv21,
-            android.graphics.ImageFormat.NV21,
-            image.width,
-            image.height,
-            null
-        )
-
-        val out = java.io.ByteArrayOutputStream()
-        yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), 100, out)
-        val jpegBytes = out.toByteArray()
-
-        return android.graphics.BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+        // CameraX 1.3.1 converts YUV_420_888 directly in native code and observes
+        // each plane's row/pixel stride. Avoid YUV -> JPEG -> Bitmap on every frame.
+        // This returns a separate bitmap: closing/reusing the camera image cannot
+        // overwrite a frame retained by the shutter or storage screen.
+        return image.toBitmap()
     }
 
     /** ✅ 회전만 (비율 유지) */
@@ -83,6 +121,13 @@ object ImageUtils {
         // 폰의 실제 물리적 방향에 맞춰 추가로 회전시켜 항상 똑바로 선 이미지를 모델에 준다.
         val rotatedForModel = rotateBitmap(cropped, extraRotationDegrees)
         val resized = Bitmap.createScaledBitmap(rotatedForModel, targetSize, targetSize, true)
+
+        // createBitmap/createScaledBitmap may return their argument unchanged.
+        // Never recycle the caller's frame or the bitmap returned for inference.
+        if (rotatedForModel !== cropped && rotatedForModel !== srcRotated && rotatedForModel !== resized) {
+            rotatedForModel.recycle()
+        }
+        if (cropped !== srcRotated && cropped !== resized) cropped.recycle()
 
         return ModelPrep(
             input = resized,

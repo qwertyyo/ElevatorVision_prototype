@@ -81,3 +81,4 @@ names:
   74: tactile_block   # 점형블록
   75: tension_weight   # 과속조절기 로프 인장추(인장 풀리)
   76: toe_board   # 카 지붕 발보호판
+  77: emergency_light   # 카 상부 비상등

@@ -37,14 +37,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import androidx.compose.ui.unit.sp
-import com.example.elevatorvision.ui.theme.OutlineDark
-import com.example.elevatorvision.ui.theme.SheetDark
-import com.example.elevatorvision.ui.theme.SheetHandle
-import com.example.elevatorvision.ui.theme.SurfaceVariantDark
-import com.example.elevatorvision.ui.theme.TextPrimary
-import com.example.elevatorvision.ui.theme.TextSecondary
-import com.example.elevatorvision.ui.theme.TextTertiary
 
 /**
  * 상태/정보를 알려주는 작은 필(pill) 배지.
@@ -55,7 +49,7 @@ fun StatusPill(
     text: String,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
-    color: Color = TextSecondary,
+    color: Color = LocalElevatorColors.current.textSecondary,
     filled: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
@@ -134,6 +128,7 @@ fun LabeledCircleIconButton(
     tint: Color = Color.White,
     onClick: () -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     val interactionSource = remember { MutableInteractionSource() }
 
     Layout(
@@ -149,7 +144,7 @@ fun LabeledCircleIconButton(
             )
             Text(
                 label,
-                color = TextSecondary,
+                color = colors.textSecondary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 letterSpacing = 0.3.sp,
@@ -183,6 +178,8 @@ fun ShutterButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val colors = LocalElevatorColors.current
+    val shutter = if (colors.light) colors.accentCard else Color.White
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(if (isPressed) 0.88f else 1f, label = "shutterScale")
@@ -192,8 +189,8 @@ fun ShutterButton(
             .size(76.dp)
             .scale(scale)
             .clip(CircleShape)
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(3.dp, Color.White, CircleShape)
+            .background(shutter.copy(alpha = 0.10f))
+            .border(3.dp, shutter, CircleShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -205,7 +202,7 @@ fun ShutterButton(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(Color.White)
+                .background(shutter)
         )
     }
 }
@@ -222,11 +219,12 @@ fun BottomSheetScaffold(
     eyebrow: String? = null,
     title: String,
     modifier: Modifier = Modifier,
-    eyebrowColor: Color = TextTertiary,
+    eyebrowColor: Color = LocalElevatorColors.current.textTertiary,
     onClose: () -> Unit = onDismiss,
     startExpanded: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val density = LocalDensity.current
         val fullHeightPx = with(density) { maxHeight.toPx() }
@@ -267,7 +265,7 @@ fun BottomSheetScaffold(
                     .height(with(density) { animatedHeightPx.toDp() })
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                    .background(SheetDark)
+                    .background(colors.sheet)
                     .navigationBarsPadding()
                     .padding(bottom = 20.dp)
             ) {
@@ -296,7 +294,7 @@ fun BottomSheetScaffold(
                         modifier = Modifier
                             .size(width = 40.dp, height = 4.dp)
                             .clip(RoundedCornerShape(2.dp))
-                            .background(SheetHandle)
+                            .background(colors.sheetHandle)
                     )
                 }
 
@@ -320,7 +318,7 @@ fun BottomSheetScaffold(
                         }
                         Text(
                             title,
-                            color = Color.White,
+                            color = if (colors.light) colors.textPrimary else Color.White,
                             fontSize = 22.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
@@ -330,12 +328,12 @@ fun BottomSheetScaffold(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(SurfaceVariantDark)
+                            .background(colors.surfaceVariant)
                     ) {
                         Icon(
                             Icons.Filled.Close,
                             contentDescription = "닫기",
-                            tint = TextPrimary,
+                            tint = colors.textPrimary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -361,8 +359,8 @@ fun BottomSheetScaffold(
 fun InfoChip(
     text: String,
     modifier: Modifier = Modifier,
-    background: Color = SurfaceVariantDark,
-    color: Color = Color(0xFFB7C2CE),
+    background: Color = LocalElevatorColors.current.surfaceVariant,
+    color: Color = LocalElevatorColors.current.textMuted,
     bold: Boolean = false
 ) {
     Text(
@@ -387,19 +385,20 @@ fun PillChip(
     height: androidx.compose.ui.unit.Dp = 40.dp,
     onClick: () -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     Box(
         modifier = modifier
             .height(height)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) TextPrimary else SurfaceVariantDark)
-            .let { m -> if (selected) m else m.border(1.dp, OutlineDark, RoundedCornerShape(999.dp)) }
+            .background(if (selected) colors.selectedBg else colors.surfaceVariant)
+            .let { m -> if (selected) m else m.border(1.dp, colors.outline, RoundedCornerShape(999.dp)) }
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text,
-            color = if (selected) Color(0xFF0A0E14) else TextPrimary,
+            color = if (selected) colors.selectedFg else colors.textPrimary,
             fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1
@@ -415,6 +414,7 @@ fun BackCircleButton(
     background: Color = Color.Transparent,
     onClick: () -> Unit
 ) {
+    val colors = LocalElevatorColors.current
     IconButton(
         onClick = onClick,
         modifier = modifier
@@ -425,7 +425,7 @@ fun BackCircleButton(
         Icon(
             Icons.AutoMirrored.Filled.KeyboardArrowLeft,
             contentDescription = contentDescription,
-            tint = Color.White,
+            tint = if (colors.light) colors.textPrimary else Color.White,
             modifier = Modifier.size(26.dp)
         )
     }

@@ -13,7 +13,7 @@ import kotlin.math.max
  * YOLO11 TFLite 추론 (Ultralytics → onnx2tf 변환본).
  * 입력 [1,S,S,3] float32 RGB 0~1, 출력 [1, 4+클래스수, 앵커수]:
  * 채널 0~3 = cx,cy,w,h (S 입력 기준 픽셀), 4~ = 클래스 점수(sigmoid 적용됨, objectness 없음), NMS는 앱에서.
- * v2.2의 12차 학습 모델(77클래스)은 S=800, 앵커 13125. 입력 크기는 모델에서 읽는다.
+ * v2.2의 18차 학습 모델(78클래스)은 S=800, 앵커 13125. 입력 크기는 모델에서 읽는다.
  * 자세한 명세: D:\elevator_dataset\runs\rf_v3_yolo11s\TFLITE_SPEC.md (v1, S=640 기준)
  * 입력은 ImageUtils가 만든 정사각형 크롭이라 레터박스 패딩 없이 리사이즈만 하면 학습 전처리와 같다.
  */
@@ -33,6 +33,11 @@ class YoloDetector(context: Context) {
     private val numChannels: Int
     private val numAnchors: Int
     private val numClasses: Int
+
+    // Reused only under detect()'s monitor. Large input/output allocations must not
+    // run on every camera frame and force frequent garbage collection.
+    private val rgbInput: RgbInputBuffer
+    private val output: Array<Array<FloatArray>>
 
     // close() 이후에 들어온 추론 요청은 네이티브 크래시 대신 빈 결과로 처리한다.
     @Volatile
@@ -58,6 +63,8 @@ class YoloDetector(context: Context) {
         numChannels = shape[1]
         numAnchors = shape[2]
         numClasses = numChannels - 4
+        rgbInput = RgbInputBuffer(inputSize * inputSize)
+        output = Array(1) { Array(numChannels) { FloatArray(numAnchors) } }
         if (numClasses != labels.size) {
             Log.w("YOLO", "모델 클래스 수($numClasses)와 labels.txt 줄 수(${labels.size})가 다름")
         }
@@ -71,7 +78,6 @@ class YoloDetector(context: Context) {
         if (closed) return emptyList()
         val inputBuffer = bitmapToFloatBuffer(bitmap)
 
-        val output = Array(1) { Array(numChannels) { FloatArray(numAnchors) } }
         interpreter.run(inputBuffer, output)
         val out = output[0]   // out[채널][앵커]
 
@@ -139,26 +145,17 @@ class YoloDetector(context: Context) {
 
     /** Bitmap → Float32 입력 버퍼 (1,S,S,3) */
     private fun bitmapToFloatBuffer(bitmap: Bitmap): ByteBuffer {
-        val buffer = ByteBuffer
-            .allocateDirect(1 * inputSize * inputSize * 3 * 4)
-            .order(ByteOrder.nativeOrder())
-
-        val resized = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
-        val pixels = IntArray(inputSize * inputSize)
-        resized.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
-
-        var idx = 0
-        for (y in 0 until inputSize) {
-            for (x in 0 until inputSize) {
-                val pixel = pixels[idx++]
-                buffer.putFloat(((pixel shr 16) and 0xFF) / 255f) // R
-                buffer.putFloat(((pixel shr 8) and 0xFF) / 255f)  // G
-                buffer.putFloat((pixel and 0xFF) / 255f)          // B
-            }
+        val resized = if (bitmap.width == inputSize && bitmap.height == inputSize) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
         }
-
-        buffer.rewind()
-        return buffer
+        try {
+            resized.getPixels(rgbInput.pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+            return rgbInput.write()
+        } finally {
+            if (resized !== bitmap) resized.recycle()
+        }
     }
     private fun nonMaxSuppression(
         boxes: List<DetectionResult>,

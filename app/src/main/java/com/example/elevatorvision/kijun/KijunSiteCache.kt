@@ -7,31 +7,39 @@ import android.util.Log
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import com.example.elevatorvision.R
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * 검사기준 통합검색 사이트의 오프라인 저장본.
- *
- * - 사이트 원본은 kijun 저장소 하나뿐이고, 이 앱 저장소에는 복사본을 두지 않는다.
- *   대신 앱이 실행 중에 사이트 주소에서 파일을 받아 폰 안(filesDir/kijun_site)에만 보관한다.
- * - WebView 요청을 가로채서, 인터넷이 되면 사이트에 확인(ETag 조건부 요청)하고 새 내용이면 저장,
- *   인터넷이 안 되거나 사이트에 못 닿으면 저장본으로 보여준다.
- * - Wi-Fi(무제한 네트워크)일 때는 prefetchAll()로 본문·그림 전체를 미리 받아 둔다.
- */
+/** Keeps a complete offline copy and caches resources opened online separately. */
 class KijunSiteCache(context: Context) {
-
     private val appContext = context.applicationContext
-    val baseUrl: String = appContext.getString(R.string.kijun_base_url).let {
-        if (it.endsWith("/")) it else "$it/"
-    }
+    val baseUrl: String = appContext.getString(R.string.kijun_base_url).trimEnd('/') + "/"
+    private val resources = KijunResources(URI(baseUrl))
     private val root = File(appContext.filesDir, "kijun_site")
-    private val metaDir = File(root, ".meta")
+    private val snapshots = File(root, ".snapshots")
+    private val pending = File(snapshots, "pending")
+    private val active = File(snapshots, "active")
 
-    fun hasIndex(): Boolean = File(root, INDEX).exists()
+    fun hasIndex(): Boolean = synchronized(snapshotLock) {
+        currentSnapshot() != null || usable(File(root, INDEX))
+    }
 
     fun isOnline(): Boolean {
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return false
@@ -39,148 +47,217 @@ class KijunSiteCache(context: Context) {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    private fun isUnmetered(): Boolean {
+    fun canAutoUpdate(): Boolean {
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return false
         return isOnline() && !cm.isActiveNetworkMetered
     }
 
-    /** 사이트 주소 안의 상대 경로. 사이트 밖 주소(글꼴 서버, 현장용어 서버 등)면 null. */
-    private fun relPath(url: String): String? {
-        if (!url.startsWith(baseUrl)) return null
-        val p = url.removePrefix(baseUrl).substringBefore('#').substringBefore('?')
-        if (p.contains("..")) return null
-        return p.ifEmpty { INDEX }
-    }
-
-    /** WebViewClient.shouldInterceptRequest 에서 부른다 (WebView 백그라운드 스레드). */
+    /** Called by WebView on a worker thread. Only GET requests for supported resources are stored. */
     fun intercept(request: WebResourceRequest): WebResourceResponse? {
         if (request.method != "GET") return null
-        val rel = relPath(request.url.toString()) ?: return null
-        val file = File(root, rel)
-
-        if (isOnline()) {
-            fetch(rel)
+        val resource = resources.request(request.url.toString()) ?: return null
+        val onlineFile = File(root, resource.path)
+        if (isOnline() && fetch(resource, root, null)) return response(onlineFile)
+        return synchronized(snapshotLock) {
+            val offlineFile = currentSnapshot()?.resolve(resource.path)
+            when {
+                offlineFile != null && usable(offlineFile) -> response(offlineFile)
+                usable(onlineFile) -> response(onlineFile)
+                else -> null
+            }
         }
-        return if (file.exists()) response(file) else null   // null = WebView가 평소대로 처리(실패 화면)
     }
 
-    /**
-     * 사이트 전체(본문 + 그림 + 수식 글꼴)를 받아 둔다. Wi-Fi에서만, 이미 있는 그림은 다시 받지 않는다.
-     * 본문(index.html)은 조건부 요청이라 바뀌지 않았으면 거의 비용이 없다.
-     * 반환값: 사이트와 맞춰 봐서 저장본이 최신이면 true (Wi-Fi가 아니거나 사이트에 못 닿으면 false).
-     */
-    fun prefetchAll(): Boolean {
-        if (!isUnmetered()) return false
-        try {
-            if (!fetch(INDEX)) return false
-            fetch("config.json")
-            val indexFile = File(root, INDEX)
-            if (!indexFile.exists()) return false
-            val html = indexFile.readText()
-
-            val wanted = mutableSetOf<String>()
-            FIG_RE.findAll(html).forEach { wanted += "fig/${it.value}" }
-            STD_RE.findAll(html).forEach { wanted += "stdimg/${it.value}" }
-            wanted += KATEX_FILES
-
-            fetch(KATEX_CSS)
-            File(root, KATEX_CSS).takeIf { it.exists() }?.readText()?.let { css ->
-                FONT_RE.findAll(css).forEach { wanted += "katex/${it.groupValues[1]}" }
+    /** Startup refreshes on unmetered connections. An explicit refresh can use mobile data too. */
+    suspend fun prefetchAll(manual: Boolean): Boolean = withContext(Dispatchers.IO) {
+        refreshMutex.withLock {
+            if (!isOnline() || (!manual && !canAutoUpdate())) return@withLock false
+            try {
+                updateSnapshot(manual)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Offline update failed", e)
+                false
             }
+        }
+    }
 
-            for (rel in wanted) {
-                if (!File(root, rel).exists()) fetch(rel)
-            }
+    private suspend fun updateSnapshot(manual: Boolean): Boolean {
+        val previous = synchronized(snapshotLock) { currentSnapshot() }
+        val documents = DOCUMENTS.map(resources::siteFile)
+        if (!downloadBatch(documents, previous)) return false
+        if (!manual && previous != null && documents.all { sameDocument(it.path, previous) }) return true
 
-            // 사이트에서 빠진 그림은 저장본에서도 지운다
-            for (dir in listOf("fig", "stdimg")) {
-                File(root, dir).listFiles()?.forEach { f ->
-                    if ("$dir/${f.name}" !in wanted) {
-                        f.delete()
-                        File(metaDir, "$dir/${f.name}.etag").delete()
-                    }
+        val expected = documents.toMutableSet()
+        var batch = resources.fromIndex(File(pending, INDEX).readText()) - expected
+        while (batch.isNotEmpty()) {
+            if (!downloadBatch(batch, previous)) return false
+            expected += batch
+            batch = batch.filter { it.path.endsWith(".css", ignoreCase = true) }
+                .flatMapTo(mutableSetOf()) { resources.fromStylesheet(it, File(pending, it.path).readText()) }
+                .minus(expected)
+        }
+
+        check(expected.all { usable(File(pending, it.path)) })
+        publishSnapshot()
+        return true
+    }
+
+    private fun sameDocument(path: String, previous: File): Boolean {
+        val old = File(previous, path)
+        val new = File(pending, path)
+        return usable(old) && old.length() == new.length() && old.readBytes().contentEquals(new.readBytes())
+    }
+
+    private suspend fun downloadBatch(batch: Collection<KijunResource>, previous: File?): Boolean = coroutineScope {
+        val permits = Semaphore(8)
+        batch.map { resource ->
+            async {
+                permits.withPermit {
+                    ensureActive()
+                    fetch(resource, pending, previous)
                 }
             }
-            return true
+        }.awaitAll().all { it }
+    }
+
+    /** A failed refresh leaves the active copy available and retains downloaded files for a retry. */
+    private fun publishSnapshot() {
+        val next = File(snapshots, "offline-${UUID.randomUUID()}")
+        move(pending, next)
+        try {
+            synchronized(snapshotLock) {
+                writeAtomically(active, next.name)
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "prefetch failed", e)
-            return false
+            move(next, pending)
+            throw e
         }
+        snapshots.listFiles()?.filter { it != next && SNAPSHOT_NAME.matches(it.name) }
+            ?.forEach { it.deleteRecursively() }
     }
 
-    // WebView는 여러 스레드로 동시에 요청하므로, 같은 파일끼리만 순서를 지키고 다른 파일은 동시에 받는다
-    private val locks = ConcurrentHashMap<String, Any>()
-
-    /** 한 파일을 조건부로 받아 저장. 200이면 새로 저장, 304면 그대로. 실패해도 저장본은 남겨 둔다. */
-    private fun fetch(rel: String): Boolean = synchronized(locks.getOrPut(rel) { Any() }) {
-        fetchLocked(rel)
+    private fun currentSnapshot(): File? {
+        val name = runCatching { active.readText().trim() }.getOrNull() ?: return null
+        if (!SNAPSHOT_NAME.matches(name)) return null
+        return File(snapshots, name).takeIf { usable(File(it, INDEX)) }
     }
 
-    private fun fetchLocked(rel: String): Boolean {
-        val file = File(root, rel)
-        val etagFile = File(metaDir, "$rel.etag")
+    private fun fetch(resource: KijunResource, destination: File, previous: File?): Boolean =
+        synchronized(locks.computeIfAbsent(resource.path) { Any() }) {
+            fetchLocked(resource, destination, previous)
+        }
+
+    private fun fetchLocked(resource: KijunResource, destination: File, previous: File?): Boolean {
+        val file = File(destination, resource.path)
+        val etagFile = etagFile(destination, resource)
+        val sourceRoot = listOfNotNull(destination, previous, root)
+            .firstOrNull { usable(File(it, resource.path)) }
+        val source = sourceRoot?.resolve(resource.path)
+        val temp = File(file.parentFile, file.name + ".part")
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(baseUrl + rel).openConnection() as HttpURLConnection).apply {
+            val etag = sourceRoot?.let { etagFile(it, resource) }?.takeIf { it.isFile }?.readText()
+            conn = (resource.url.toURL().openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4_000
                 readTimeout = 15_000
-                if (file.exists() && etagFile.exists()) {
-                    setRequestProperty("If-None-Match", etagFile.readText())
-                }
+                setRequestProperty("Accept-Encoding", "identity")
+                if (!etag.isNullOrEmpty()) setRequestProperty("If-None-Match", etag)
             }
             when (conn.responseCode) {
-                HttpURLConnection.HTTP_NOT_MODIFIED -> true
-                HttpURLConnection.HTTP_OK -> {
-                    file.parentFile?.mkdirs()
-                    val tmp = File(file.parentFile, file.name + ".part")
-                    conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                    if (!tmp.renameTo(file)) {
-                        file.delete()
-                        tmp.renameTo(file)
-                    }
-                    val etag = conn.getHeaderField("ETag")
-                    if (etag != null) {
-                        etagFile.parentFile?.mkdirs()
-                        etagFile.writeText(etag)
-                    } else {
-                        etagFile.delete()
+                HttpURLConnection.HTTP_NOT_MODIFIED -> {
+                    if (source == null || !usable(source)) return false
+                    if (source != file) {
+                        file.parentFile?.mkdirs()
+                        Files.copy(source.toPath(), temp.toPath(), REPLACE_EXISTING)
+                        install(temp, file, etagFile, etag)
                     }
                     true
                 }
-                else -> false
+                HttpURLConnection.HTTP_OK -> {
+                    file.parentFile?.mkdirs()
+                    val length = conn.inputStream.use { input -> temp.outputStream().use { input.copyTo(it) } }
+                    val expected = conn.contentLengthLong
+                    if (length == 0L || (expected >= 0L && length != expected)) return false
+                    install(temp, file, etagFile, conn.getHeaderField("ETag"))
+                    true
+                }
+                else -> {
+                    Log.w(TAG, "HTTP ${conn.responseCode} for ${resource.path}")
+                    false
+                }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "fetch failed: $rel (${e.javaClass.simpleName})")
+            Log.w(TAG, "Download failed: ${resource.path} (${e.javaClass.simpleName})")
             false
         } finally {
             conn?.disconnect()
+            temp.delete()
         }
     }
+
+    private fun install(temp: File, file: File, etagFile: File, etag: String?) {
+        // Invalidate the old ETag before replacing the asset so an interruption can't reuse it.
+        Files.deleteIfExists(etagFile.toPath())
+        move(temp, file)
+        if (!etag.isNullOrEmpty()) writeAtomically(etagFile, etag)
+    }
+
+    private fun writeAtomically(file: File, text: String) {
+        file.parentFile?.mkdirs()
+        val temp = File(file.parentFile, file.name + ".part")
+        try {
+            temp.writeText(text)
+            move(temp, file)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun etagFile(directory: File, resource: KijunResource) =
+        File(directory, ".meta/${resource.path}.etag")
 
     private fun response(file: File): WebResourceResponse {
         val mime = when (file.extension.lowercase()) {
             "html" -> "text/html"
-            "js" -> "application/javascript"
+            "js", "mjs" -> "application/javascript"
             "css" -> "text/css"
             "json" -> "application/json"
             "webp" -> "image/webp"
             "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "gif" -> "image/gif"
+            "svg" -> "image/svg+xml"
+            "avif" -> "image/avif"
+            "woff" -> "font/woff"
             "woff2" -> "font/woff2"
+            "ttf" -> "font/ttf"
+            "otf" -> "font/otf"
             else -> "application/octet-stream"
         }
         val encoding = if (mime.startsWith("text/") || mime.endsWith("json") || mime.endsWith("javascript")) "utf-8" else null
-        return WebResourceResponse(mime, encoding, FileInputStream(file))
+        return WebResourceResponse(mime, encoding, file.inputStream()).apply {
+            if (file.extension.lowercase() in FONT_TYPES) {
+                responseHeaders = mapOf("Access-Control-Allow-Origin" to "*")
+            }
+        }
     }
 
     companion object {
         private const val TAG = "KijunSiteCache"
         private const val INDEX = "index.html"
-        private const val KATEX_CSS = "katex/katex.min.css"
-        private val KATEX_FILES = listOf(KATEX_CSS, "katex/katex.min.js")
+        private val DOCUMENTS = listOf(INDEX, "config.json", "release.json")
+        private val FONT_TYPES = setOf("woff", "woff2", "ttf", "otf")
+        private val SNAPSHOT_NAME = Regex("""offline-[0-9a-f-]+""")
+        private val snapshotLock = Any()
+        private val refreshMutex = Mutex()
+        private val locks = ConcurrentHashMap<String, Any>()
 
-        // 본문 데이터 안에 그림 파일 이름이 들어 있다 (연혁집 그림 fig/, 표준화 그림 stdimg/)
-        private val FIG_RE = Regex("""he[ls]_p\d+_\d+\.webp""")
-        private val STD_RE = Regex("""std-\d+_[0-9a-f]+\.webp""")
-        private val FONT_RE = Regex("""url\((fonts/[^)]+\.woff2)\)""")
+        private fun usable(file: File): Boolean = file.isFile && file.length() > 0
+
+        private fun move(source: File, destination: File) {
+            Files.move(source.toPath(), destination.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        }
     }
 }
