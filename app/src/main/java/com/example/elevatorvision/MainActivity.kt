@@ -15,14 +15,20 @@ import androidx.core.view.WindowCompat
 import com.example.elevatorvision.kijun.KijunClassMap
 import com.example.elevatorvision.kijun.KijunDownloadProgress
 import com.example.elevatorvision.kijun.KijunSiteCache
+import com.example.elevatorvision.ui.KijunWebViewPool
+import com.example.elevatorvision.ui.LocalKijunWebViewPool
 import com.example.elevatorvision.ui.theme.ElevatorVisionTheme
+import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 
 class MainActivity : ComponentActivity() {
+    private lateinit var kijunWebViewPool: KijunWebViewPool
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        kijunWebViewPool = KijunWebViewPool(this)
 
         val preferences = getPreferences(MODE_PRIVATE)
         val systemBars = WindowCompat.getInsetsController(window, window.decorView)
@@ -36,15 +42,24 @@ class MainActivity : ComponentActivity() {
                 systemBars.isAppearanceLightNavigationBars = lightTheme
             }
             ElevatorVisionTheme(light = lightTheme) {
-                val scheme = MaterialTheme.colorScheme
-                Surface(Modifier.fillMaxSize(), color = if (lightTheme) scheme.background else scheme.surface) {
-                    AppRoot(onToggleTheme = {
-                        lightTheme = !lightTheme
-                        preferences.edit().putBoolean("light_theme", lightTheme).apply()
-                    })
+                CompositionLocalProvider(LocalKijunWebViewPool provides kijunWebViewPool) {
+                    val scheme = MaterialTheme.colorScheme
+                    Surface(Modifier.fillMaxSize(), color = if (lightTheme) scheme.background else scheme.surface) {
+                        AppRoot(onToggleTheme = {
+                            lightTheme = !lightTheme
+                            preferences.edit().putBoolean("light_theme", lightTheme).apply()
+                        })
+                    }
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (::kijunWebViewPool.isInitialized) {
+            kijunWebViewPool.destroy()
+        }
+        super.onDestroy()
     }
 }
 
@@ -69,6 +84,8 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
     remember { KijunClassMap.load(appContext) }
 
     val cache = remember { KijunSiteCache(appContext) }
+    val webViewPool = LocalKijunWebViewPool.current
+    val colors = LocalElevatorColors.current
     val scope = rememberCoroutineScope()
     fun idleKijunStatus(): KijunStatus = when {
         cache.hasCompleteOfflineCopy() -> KijunStatus.SAVED
@@ -107,6 +124,13 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
     LaunchedEffect(stack.last()) {
         if (stack.last() == Screen.Home && kijunStatus == KijunStatus.NONE) {
             kijunStatus = idleKijunStatus()
+        }
+    }
+
+    // 로컬 저장본이 준비돼 있으면 첫 화면에서 WebView를 미리 띄워 두어 진입 지연을 없앤다.
+    LaunchedEffect(kijunStatus, colors.light) {
+        if (kijunStatus != KijunStatus.UPDATING && cache.hasIndex()) {
+            webViewPool?.warmUp(cache, colors)
         }
     }
 

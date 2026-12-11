@@ -20,7 +20,10 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
@@ -30,6 +33,7 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
 
 data class KijunDownloadProgress(val completed: Int, val total: Int) {
     val fraction: Float get() = if (total > 0) (completed.toFloat() / total).coerceIn(0f, 1f) else 0f
@@ -55,6 +59,8 @@ class KijunSiteCache(context: Context) {
 
     fun hasIndex(): Boolean = store.hasIndex()
 
+    fun currentSnapshotId(): String? = store.currentSnapshotId()
+
     fun isOnline(): Boolean {
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return false
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
@@ -69,8 +75,13 @@ class KijunSiteCache(context: Context) {
     /** Called by WebView on a worker thread. Only GET requests for supported resources are stored. */
     fun intercept(request: WebResourceRequest): WebResourceResponse? {
         if (request.method != "GET") return null
-        val online = isOnline()
-        val (file, stream) = store.openForRequest(request.url.toString(), online) ?: return null
+        val url = request.url.toString()
+        // Use the device's built-in Korean system font instead of downloading/parsing ~9 MB of
+        // unsubsetted Google TTF files on every WebView open.
+        if (store.isBlockedExternalFont(url)) {
+            return WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(ByteArray(0)))
+        }
+        val (file, stream) = store.openForRequest(url, isOnline()) ?: return null
         return response(file, stream)
     }
 
@@ -148,22 +159,36 @@ internal class KijunOfflineStore(
         currentSnapshot() != null || usable(File(root, INDEX))
     }
 
+    fun currentSnapshotId(): String? = synchronized(snapshotLock) {
+        currentSnapshot()?.name
+    }
+
+    fun isBlockedExternalFont(url: String): Boolean = resources.isBlockedExternalFont(url)
+
     fun openForRequest(url: String, online: Boolean): Pair<File, InputStream>? {
         val resource = resources.request(url) ?: return null
-        val onlineFile = File(root, resource.path)
-        val previous = synchronized(snapshotLock) { currentSnapshot() }
-        if (online && fetch(resource, root, previous) == FetchResult.OK && usable(onlineFile)) {
-            return runCatching { onlineFile to onlineFile.inputStream() }.getOrNull()
-        }
-        // Open the stream under snapshotLock so concurrent snapshot cleanup cannot unlink it first.
-        return synchronized(snapshotLock) {
+        // Snapshot-first: when a verified offline snapshot has this resource, serve it directly
+        // from local storage with zero network blocking or lock contention. Background/manual
+        // prefetchAll() keeps the snapshot updated atomically.
+        val fromSnapshot = synchronized(snapshotLock) {
             val offlineFile = currentSnapshot()?.resolve(resource.path)
-            val chosen = when {
-                offlineFile != null && usable(offlineFile) -> offlineFile
-                usable(onlineFile) -> onlineFile
-                else -> null
-            } ?: return@synchronized null
-            runCatching { chosen to chosen.inputStream() }.getOrNull()
+            if (offlineFile != null && usable(offlineFile)) {
+                runCatching { offlineFile to BufferedInputStream(offlineFile.inputStream(), IO_BUFFER_SIZE) }.getOrNull()
+            } else {
+                null
+            }
+        }
+        if (fromSnapshot != null) return fromSnapshot
+
+        // Fallback before the first offline snapshot exists (or for any file absent from it).
+        val onlineFile = File(root, resource.path)
+        if (online && fetch(resource, root, null) == FetchResult.OK && usable(onlineFile)) {
+            return runCatching { onlineFile to BufferedInputStream(onlineFile.inputStream(), IO_BUFFER_SIZE) }.getOrNull()
+        }
+        return if (usable(onlineFile)) {
+            runCatching { onlineFile to BufferedInputStream(onlineFile.inputStream(), IO_BUFFER_SIZE) }.getOrNull()
+        } else {
+            null
         }
     }
 
@@ -189,11 +214,21 @@ internal class KijunOfflineStore(
         val documents = DOCUMENTS.map(resources::siteFile)
         if (downloadBatch(documents, previous) == null) return false
 
+        // Fast path: if documents did not change and the active snapshot already carries the
+        // current completeness marker, skip reading/parsing the 10 MB index.html JSON on startup.
+        if (!manual && previous != null &&
+            File(previous, COMPLETE_MARKER).isFile &&
+            documents.all { sameDocument(it.path, previous) }
+        ) {
+            return true
+        }
+
         val indexResources = resources.fromIndex(File(pending, INDEX).readText())
         if (!manual && previous != null &&
             documents.all { sameDocument(it.path, previous) } &&
             snapshotHasAllRequired(previous, indexResources)
         ) {
+            writeAtomically(File(previous, COMPLETE_MARKER), COMPLETE_VERSION)
             return true
         }
 
@@ -225,6 +260,7 @@ internal class KijunOfflineStore(
         }
 
         check(expectedRequired.all { usable(File(pending, it.path)) })
+        writeAtomically(File(pending, COMPLETE_MARKER), COMPLETE_VERSION)
         publishSnapshot()
         onProgress(KijunDownloadProgress(total.get(), total.get()))
         return true
@@ -250,7 +286,7 @@ internal class KijunOfflineStore(
     private fun sameDocument(path: String, previous: File): Boolean {
         val old = File(previous, path)
         val new = File(pending, path)
-        return usable(old) && old.length() == new.length() && old.readBytes().contentEquals(new.readBytes())
+        return usable(old) && usable(new) && filesEqual(old, new)
     }
 
     private suspend fun downloadBatch(
@@ -357,7 +393,7 @@ internal class KijunOfflineStore(
             conn = connect(resource.url).apply {
                 connectTimeout = 8_000
                 readTimeout = 20_000
-                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Accept-Encoding", "gzip")
                 if (!etag.isNullOrEmpty()) setRequestProperty("If-None-Match", etag)
             }
             when (val code = conn.responseCode) {
@@ -372,9 +408,16 @@ internal class KijunOfflineStore(
                 }
                 HttpURLConnection.HTTP_OK -> {
                     file.parentFile?.mkdirs()
-                    val length = conn.inputStream.use { input -> temp.outputStream().use { input.copyTo(it) } }
+                    val gzipped = conn.contentEncoding.equals("gzip", ignoreCase = true)
+                    val wire = CountingInputStream(conn.inputStream)
+                    val decoded: InputStream = if (gzipped) GZIPInputStream(wire) else wire
+                    val decodedLength = decoded.use { input ->
+                        temp.outputStream().use { input.copyTo(it, IO_BUFFER_SIZE) }
+                    }
                     val expected = conn.contentLengthLong
-                    if (length == 0L || (expected >= 0L && length != expected)) return FetchResult.RETRYABLE
+                    if (decodedLength == 0L || (expected >= 0L && wire.bytesRead != expected)) {
+                        return FetchResult.RETRYABLE
+                    }
                     install(temp, file, etagFile, conn.getHeaderField("ETag"))
                     FetchResult.OK
                 }
@@ -417,13 +460,56 @@ internal class KijunOfflineStore(
     private fun etagFile(directory: File, resource: KijunResource) =
         File(directory, ".meta/${resource.path}.etag")
 
+    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val value = super.read()
+            if (value >= 0) bytesRead++
+            return value
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val count = super.read(b, off, len)
+            if (count > 0) bytesRead += count
+            return count
+        }
+    }
+
     companion object {
         private const val INDEX = "index.html"
+        private const val COMPLETE_VERSION = "v3"
+        private const val COMPLETE_MARKER = ".meta/complete.$COMPLETE_VERSION"
+        private const val IO_BUFFER_SIZE = 64 * 1024
         private val DOCUMENTS = listOf(INDEX, "config.json", "release.json")
         private val SNAPSHOT_NAME = Regex("""offline-[0-9a-f-]+""")
         private val RETRY_BACKOFF_MS = longArrayOf(300L, 900L)
 
         private fun usable(file: File): Boolean = file.isFile && file.length() > 0
+
+        private fun filesEqual(a: File, b: File): Boolean {
+            if (a.length() != b.length()) return false
+            val bufA = ByteArray(IO_BUFFER_SIZE)
+            val bufB = ByteArray(IO_BUFFER_SIZE)
+            a.inputStream().use { inA ->
+                b.inputStream().use { inB ->
+                    while (true) {
+                        val nA = inA.read(bufA)
+                        if (nA <= 0) return inB.read() == -1
+                        var readB = 0
+                        while (readB < nA) {
+                            val n = inB.read(bufB, readB, nA - readB)
+                            if (n <= 0) return false
+                            readB += n
+                        }
+                        for (i in 0 until nA) {
+                            if (bufA[i] != bufB[i]) return false
+                        }
+                    }
+                }
+            }
+        }
 
         private fun move(source: File, destination: File) {
             Files.move(source.toPath(), destination.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)

@@ -10,6 +10,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -18,6 +19,7 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPOutputStream
 
 class KijunOfflineStoreTest {
     @get:Rule
@@ -43,7 +45,8 @@ class KijunOfflineStoreTest {
             "alternative_criteria": {
               "media": {"m1": {"file": "object-abc.webp"}},
               "topics": [{"versions": [{"pages": [["cargo-01.webp", 1000, 1400]]}]}]
-            }
+            },
+            "law": [{"text": "\u2063TBL{\"rows\":[[{\"t\":\"\\u0010law-kc1.webp|300|400\\u000e\"}]]}"}]
           }
           </script>
         </body>
@@ -51,28 +54,27 @@ class KijunOfflineStoreTest {
     """.trimIndent()
 
     private fun baseAssets(): MutableMap<String, FakePayload> = linkedMapOf(
-        "https://qwertyyo.github.io/kijun/index.html" to FakePayload(sampleHtml().toByteArray(), "\"idx-1\""),
+        "https://qwertyyo.github.io/kijun/index.html" to FakePayload(sampleHtml().toByteArray(), "\"idx-1\"", gzip = true),
         "https://qwertyyo.github.io/kijun/config.json" to FakePayload("{}".toByteArray(), "\"cfg-1\""),
         "https://qwertyyo.github.io/kijun/release.json" to FakePayload("{\"version\":\"1\"}".toByteArray(), "\"rel-1\""),
         "https://qwertyyo.github.io/kijun/katex/katex.min.css" to FakePayload(
             "@font-face{src:url(fonts/KaTeX_Main-Regular.woff2)}".toByteArray(),
-            "\"kcss-1\""
+            "\"kcss-1\"",
+            gzip = true
         ),
-        "https://qwertyyo.github.io/kijun/katex/katex.min.js" to FakePayload("window.katex={};".toByteArray(), "\"kjs-1\""),
+        "https://qwertyyo.github.io/kijun/katex/katex.min.js" to FakePayload("window.katex={};".toByteArray(), "\"kjs-1\"", gzip = true),
         "https://qwertyyo.github.io/kijun/katex/fonts/KaTeX_Main-Regular.woff2" to FakePayload("WOFF2".toByteArray(), "\"kf-1\""),
         "https://qwertyyo.github.io/kijun/fig/hel_p19_0.webp" to FakePayload("IMG_HEL".toByteArray(), "\"f1\""),
         "https://qwertyyo.github.io/kijun/fig/es_figure_%E2%85%A0_2.webp" to FakePayload("IMG_ROMAN".toByteArray(), "\"f2\""),
+        "https://qwertyyo.github.io/kijun/fig/law-kc1.webp" to FakePayload("IMG_KC".toByteArray(), "\"f6\""),
         "https://qwertyyo.github.io/kijun/stdimg/std-9.webp" to FakePayload("IMG_STD".toByteArray(), "\"f3\""),
         "https://qwertyyo.github.io/kijun/alt-pages/object-abc.webp" to FakePayload("IMG_ALT_OBJ".toByteArray(), "\"f4\""),
-        "https://qwertyyo.github.io/kijun/alt-pages/cargo-01.webp" to FakePayload("IMG_ALT_PAGE".toByteArray(), "\"f5\""),
-        googleCssUrl to FakePayload("@font-face{src:url(https://fonts.gstatic.com/s/ibm/a.ttf)}".toByteArray(), null),
-        "https://fonts.gstatic.com/s/ibm/a.ttf" to FakePayload("TTF".toByteArray(), "\"gf-1\"")
+        "https://qwertyyo.github.io/kijun/alt-pages/cargo-01.webp" to FakePayload("IMG_ALT_PAGE".toByteArray(), "\"f5\"")
     )
 
     @Test
-    fun syncDownloadsAllImagesReportsProgressAndServesOffline() = runBlocking {
+    fun syncDownloadsGzippedDocumentsAndAllImagesAndServesSnapshotFirstEvenOnline() = runBlocking {
         val root = tempFolder.newFolder("kijun_site")
-        // Simulate opening online once before any complete snapshot exists.
         root.resolve("index.html").writeText("<html>old online-only</html>")
 
         val server = FakeServer(baseAssets())
@@ -86,19 +88,34 @@ class KijunOfflineStoreTest {
 
         assertTrue(ok)
         assertTrue(store.hasCompleteOfflineCopy())
+        assertNotNull(store.currentSnapshotId())
         assertTrue(updates.isNotEmpty())
         assertEquals(updates.last().total, updates.last().completed)
-        assertTrue(updates.last().total >= 11)
+        assertEquals(0, server.requestCount(googleCssUrl))
 
-        val expectedOffline = mapOf(
+        val totalRequestsAfterSync = server.totalRequests()
+
+        val expectedAssets = mapOf(
+            "https://qwertyyo.github.io/kijun/" to sampleHtml(),
             "https://qwertyyo.github.io/kijun/fig/hel_p19_0.webp" to "IMG_HEL",
             "https://qwertyyo.github.io/kijun/fig/es_figure_%E2%85%A0_2.webp" to "IMG_ROMAN",
+            "https://qwertyyo.github.io/kijun/fig/law-kc1.webp" to "IMG_KC",
             "https://qwertyyo.github.io/kijun/stdimg/std-9.webp" to "IMG_STD",
             "https://qwertyyo.github.io/kijun/alt-pages/object-abc.webp" to "IMG_ALT_OBJ",
             "https://qwertyyo.github.io/kijun/alt-pages/cargo-01.webp" to "IMG_ALT_PAGE",
             "https://qwertyyo.github.io/kijun/katex/fonts/KaTeX_Main-Regular.woff2" to "WOFF2"
         )
-        for ((url, expectedBody) in expectedOffline) {
+        // Snapshot-first: opening while ONLINE must serve from snapshot with ZERO network calls!
+        for ((url, expectedBody) in expectedAssets) {
+            val opened = store.openForRequest(url, online = true)
+            assertNotNull("Expected snapshot file for $url", opened)
+            val bytes = opened!!.second.use { it.readBytes() }
+            assertArrayEquals(expectedBody.toByteArray(), bytes)
+        }
+        assertEquals(totalRequestsAfterSync, server.totalRequests())
+
+        // Opening while OFFLINE serves the exact same files.
+        for ((url, expectedBody) in expectedAssets) {
             val opened = store.openForRequest(url, online = false)
             assertNotNull("Expected offline file for $url", opened)
             val bytes = opened!!.second.use { it.readBytes() }
@@ -133,20 +150,7 @@ class KijunOfflineStoreTest {
     }
 
     @Test
-    fun ignoresOptionalGoogleFontsFailureAndPublishesAllRequiredImages() = runBlocking {
-        val root = tempFolder.newFolder("kijun_opt_font")
-        val assets = baseAssets()
-        assets.remove(googleCssUrl)
-        val server = FakeServer(assets)
-        val store = KijunOfflineStore(base, root, connect = server::connect, retryBackoffMs = longArrayOf(1L, 1L))
-
-        assertTrue(store.sync(manual = true))
-        assertTrue(store.hasCompleteOfflineCopy())
-        assertNotNull(store.openForRequest("https://qwertyyo.github.io/kijun/alt-pages/cargo-01.webp", online = false))
-    }
-
-    @Test
-    fun autoUpdateSkipsWhenCompleteAndRepairsMissingImageWhenDocumentsUnchanged() = runBlocking {
+    fun autoUpdateUsesFastMarkerSkipAndRepairsLegacySnapshotsWithoutMarker() = runBlocking {
         val root = tempFolder.newFolder("kijun_repair")
         val server = FakeServer(baseAssets())
         val store = KijunOfflineStore(base, root, connect = server::connect, retryBackoffMs = longArrayOf(1L, 1L))
@@ -155,20 +159,29 @@ class KijunOfflineStoreTest {
         val cargoUrl = "https://qwertyyo.github.io/kijun/alt-pages/cargo-01.webp"
         val beforeSkip = server.requestCount(cargoUrl)
 
-        // Same documents + all required files present -> auto-update skips image downloads.
+        // Same documents + complete marker -> fast skip without touching images.
         assertTrue(store.sync(manual = false))
         assertEquals(beforeSkip, server.requestCount(cargoUrl))
 
-        // Delete one required image from active snapshot -> auto-update must detect & repair it.
+        // Simulate upgrading from an older snapshot without complete.v3 marker and missing an image.
         val activeSnapshot = store.currentSnapshot()!!
+        assertTrue(activeSnapshot.resolve(".meta/complete.v3").delete())
         assertTrue(activeSnapshot.resolve("alt-pages/cargo-01.webp").delete())
 
         assertTrue(store.sync(manual = false))
         assertTrue(server.requestCount(cargoUrl) > beforeSkip)
+        assertTrue(store.currentSnapshot()!!.resolve(".meta/complete.v3").isFile)
         assertNotNull(store.openForRequest(cargoUrl, online = false))
     }
 
-    private data class FakePayload(val bytes: ByteArray, val etag: String?)
+    private data class FakePayload(val bytes: ByteArray, val etag: String?, val gzip: Boolean = false) {
+        val wireBytes: ByteArray by lazy {
+            if (!gzip) bytes
+            else ByteArrayOutputStream().apply {
+                GZIPOutputStream(this).use { it.write(bytes) }
+            }.toByteArray()
+        }
+    }
 
     private class FakeServer(
         private val assets: Map<String, FakePayload>,
@@ -177,6 +190,8 @@ class KijunOfflineStoreTest {
         private val counts = ConcurrentHashMap<String, AtomicInteger>()
 
         fun requestCount(url: String): Int = counts[url]?.get() ?: 0
+
+        fun totalRequests(): Int = counts.values.sumOf { it.get() }
 
         fun connect(uri: URI): HttpURLConnection {
             val key = uri.toASCIIString()
@@ -218,25 +233,40 @@ class KijunOfflineStoreTest {
             resolvedCode = if (!found.etag.isNullOrEmpty() && reqEtag == found.etag) 304 else 200
         }
 
+        private fun sendsGzip(): Boolean =
+            payload?.gzip == true && headers["Accept-Encoding"]?.contains("gzip", ignoreCase = true) == true
+
         override fun getResponseCode(): Int {
             resolve()
             return resolvedCode!!
         }
 
+        override fun getContentEncoding(): String? {
+            resolve()
+            return if (resolvedCode == 200 && sendsGzip()) "gzip" else null
+        }
+
         override fun getContentLengthLong(): Long {
             resolve()
-            return if (resolvedCode == 200) payload!!.bytes.size.toLong() else -1L
+            return if (resolvedCode == 200) {
+                if (sendsGzip()) payload!!.wireBytes.size.toLong() else payload!!.bytes.size.toLong()
+            } else -1L
         }
 
         override fun getHeaderField(name: String?): String? {
             resolve()
-            return if (name.equals("ETag", ignoreCase = true)) payload?.etag else null
+            return when {
+                name.equals("ETag", ignoreCase = true) -> payload?.etag
+                name.equals("Content-Encoding", ignoreCase = true) -> getContentEncoding()
+                else -> null
+            }
         }
 
         override fun getInputStream(): InputStream {
             resolve()
             if (resolvedCode != 200) throw IOException("HTTP $resolvedCode")
-            return ByteArrayInputStream(payload!!.bytes)
+            val bytes = if (sendsGzip()) payload!!.wireBytes else payload!!.bytes
+            return ByteArrayInputStream(bytes)
         }
 
         override fun connect() = Unit

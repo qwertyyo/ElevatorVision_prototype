@@ -3,7 +3,6 @@ package com.example.elevatorvision.kijun
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
-import java.security.MessageDigest
 
 internal data class KijunResource(
     val url: URI,
@@ -17,6 +16,17 @@ internal class KijunResources(private val base: URI) {
         checkNotNull(resolve(base, path)) { "Invalid site path: $path" }
 
     fun request(url: String): KijunResource? = resolve(base, url)
+
+    fun isBlockedExternalFont(url: String): Boolean {
+        val parsed = try {
+            URI(url.trim())
+        } catch (_: IllegalArgumentException) {
+            return false
+        } catch (_: java.net.URISyntaxException) {
+            return false
+        }
+        return parsed.scheme == "https" && parsed.host in BLOCKED_FONT_HOSTS
+    }
 
     fun fromIndex(html: String): Set<KijunResource> = buildSet {
         val tag = DATA_TAG.find(html) ?: error("Missing KIJUN search data")
@@ -112,8 +122,9 @@ internal class KijunResources(private val base: URI) {
     }
 
     private fun findInlineFigures(text: String, into: MutableSet<KijunResource>) {
-        if ('\u0010' !in text) return
-        // KIJUN renders packed historical figures in fig/ and stb_ table images in stdimg/.
+        if ('\u0010' !in text && "\\u0010" !in text) return
+        // KIJUN renders packed figures in fig/ and stb_ table images in stdimg/.
+        // Double-encoded TBL payloads inside JSON strings keep literal \u0010...\u000e escapes.
         for (match in INLINE_FIGURE.findAll(text)) {
             val file = match.groupValues[1]
             addFigure(if (file.startsWith("stb_")) "stdimg" else "fig", file, into)
@@ -163,31 +174,20 @@ internal class KijunResources(private val base: URI) {
             val requestUrl = URI.create(base.resolve(relative).toASCIIString())
             return KijunResource(requestUrl, relative)
         }
-
-        val extension = when {
-            url.host == "fonts.googleapis.com" && path in FONT_STYLESHEETS -> "css"
-            url.host == "fonts.gstatic.com" && path.startsWith("/s/") &&
-                path.substringAfterLast('.').lowercase() in FONT_TYPES -> path.substringAfterLast('.').lowercase()
-            else -> return null
-        }
-        val requestUrl = URI(url.toASCIIString().substringBefore('#'))
-        val key = MessageDigest.getInstance("SHA-256").digest(requestUrl.toString().toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        return KijunResource(requestUrl, ".external/$key.$extension", optional = true)
+        return null
     }
 
     companion object {
         private val RESOURCE_TAG = Regex("""<(?:img|source|script|link)\b[^>]*>""", RegexOption.IGNORE_CASE)
         private val ASSET_ATTRIBUTE = Regex("""\b(srcset|src|href)\s*=\s*(["'])(.*?)\2""", RegexOption.IGNORE_CASE)
         private val DATA_TAG = Regex("""<script\b[^>]*\bid\s*=\s*["']data["'][^>]*>""", RegexOption.IGNORE_CASE)
-        private val INLINE_FIGURE = Regex("""\x10([^|\r\n]+)\|\d+\|\d+\x0e""")
+        private val INLINE_FIGURE = Regex("""(?:\\u0010|\x10)([^|\r\n\\]+)\|\d+\|\d+(?:\\u000e|\x0e)""")
         private val IMAGE_FILE = Regex("""[\p{L}\p{M}\p{N}_.-]+\.(?:webp|png|jpe?g|gif|svg|avif)""", RegexOption.IGNORE_CASE)
         private val SAFE_PATH = Regex("""[\p{L}\p{M}\p{N}_./-]+""")
         private val CSS_URL = Regex("""url\(\s*["']?([^\s"')]+)["']?\s*\)""", RegexOption.IGNORE_CASE)
         private val CSS_IMPORT = Regex("""@import\s+["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val FIGURE_FOLDERS = setOf("fig", "stdimg", "alt-pages")
-        private val FONT_STYLESHEETS = setOf("/css", "/css2")
+        private val BLOCKED_FONT_HOSTS = setOf("fonts.googleapis.com", "fonts.gstatic.com")
         private val LEGACY_FONT_TYPES = setOf("woff", "ttf", "otf")
-        private val FONT_TYPES = LEGACY_FONT_TYPES + "woff2"
     }
 }

@@ -3,6 +3,7 @@ package com.example.elevatorvision.kijun
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.URI
@@ -12,7 +13,7 @@ class KijunResourcesTest {
     private val resources = KijunResources(base)
 
     @Test
-    fun extractsAllFigureFoldersIncludingAlternativeCriteriaAndInlineMarkers() {
+    fun extractsAllFigureFoldersIncludingAlternativeCriteriaAndDoubleEncodedTables() {
         val html = """
             <!doctype html>
             <html>
@@ -50,7 +51,10 @@ class KijunResourcesTest {
                     }
                   ]
                 },
-                "law": [{"title": "보기\" src=\"/LSW/images/button/btn_more_bu.gif\" /><img src=\"fig/should_not_match.webp\">"}]
+                "law": [
+                  {"title": "보기\" src=\"/LSW/images/button/btn_more_bu.gif\" /><img src=\"fig/should_not_match.webp\">"},
+                  {"text": "도안\n\u2063TBL{\"rows\":[[{\"t\":\"\\u0010law-rule-byl5-kc1.webp|300|452\\u000eKC\\u0011\"}]]}"}
+                ]
               }
               </script>
               <script>const s = `<img src="fig/${'$'}{f.file}">`;</script>
@@ -60,7 +64,6 @@ class KijunResourcesTest {
 
         val found = resources.fromIndex(html)
         val requiredPaths = found.filterNot { it.optional }.map { it.path }.toSet()
-        val optionalPaths = found.filter { it.optional }.map { it.path }.toSet()
 
         assertEquals(
             setOf(
@@ -77,15 +80,22 @@ class KijunResourcesTest {
                 "alt-pages/object-08c8cf38dd78a4d2.webp",
                 "alt-pages/object-0e80b651a6d5de0f.webp",
                 "alt-pages/cargo-01.webp",
-                "alt-pages/mobile-01.webp"
+                "alt-pages/mobile-01.webp",
+                "fig/law-rule-byl5-kc1.webp"
             ),
             requiredPaths
         )
         assertFalse(requiredPaths.contains("fig/object-08c8cf38dd78a4d2.webp"))
         assertFalse(requiredPaths.contains("fig/should_not_match.webp"))
-        assertEquals(1, optionalPaths.size)
-        assertTrue(optionalPaths.single().startsWith(".external/"))
-        assertTrue(optionalPaths.single().endsWith(".css"))
+        assertTrue(found.none { it.optional })
+    }
+
+    @Test
+    fun blocksExternalGoogleFontsAndAllowsSiteResources() {
+        assertTrue(resources.isBlockedExternalFont("https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR"))
+        assertTrue(resources.isBlockedExternalFont("https://fonts.gstatic.com/s/ibmplexsanskr/v11/sample.ttf"))
+        assertFalse(resources.isBlockedExternalFont("https://qwertyyo.github.io/kijun/katex/fonts/KaTeX_Main-Regular.woff2"))
+        assertNull(resources.request("https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR"))
     }
 
     @Test
@@ -103,7 +113,7 @@ class KijunResourcesTest {
     }
 
     @Test
-    fun stylesheetPrefersWoff2OverLegacyFontsAndMarksExternalFontsOptional() {
+    fun stylesheetPrefersWoff2OverLegacyFonts() {
         val katexSheet = resources.siteFile("katex/katex.min.css")
         val katexCss = """
             @font-face {
@@ -115,12 +125,5 @@ class KijunResourcesTest {
         val katexAssets = resources.fromStylesheet(katexSheet, katexCss)
         assertEquals(setOf("katex/fonts/KaTeX_Main-Regular.woff2"), katexAssets.map { it.path }.toSet())
         assertTrue(katexAssets.none { it.optional })
-
-        val googleSheet = resources.request("https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR")!!
-        val googleCss = "@font-face { src: url(https://fonts.gstatic.com/s/ibmplexsanskr/v10/sample.ttf) format('truetype'); }"
-        val googleFonts = resources.fromStylesheet(googleSheet, googleCss)
-        assertEquals(1, googleFonts.size)
-        assertTrue(googleFonts.single().optional)
-        assertTrue(googleFonts.single().path.endsWith(".ttf"))
     }
 }
