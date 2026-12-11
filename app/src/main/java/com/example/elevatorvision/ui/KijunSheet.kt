@@ -3,9 +3,12 @@ package com.example.elevatorvision.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -16,8 +19,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -29,15 +35,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import com.example.elevatorvision.kijun.KijunClassMap
 import com.example.elevatorvision.kijun.KijunSiteCache
 import com.example.elevatorvision.ui.theme.DetectionAccent
 import com.example.elevatorvision.ui.theme.ElevatorColors
+import com.example.elevatorvision.ui.theme.LocalElevatorColors
 import org.json.JSONObject
 
 /**
@@ -66,7 +73,10 @@ fun KijunSheet(
         KijunClassMap.find(className)
     }
     val cache = remember { KijunSiteCache(context) }
-    val online = remember { cache.isOnline() }
+    var refreshTick by remember { mutableIntStateOf(0) }
+    val online = remember(refreshTick) { cache.isOnline() }
+    val hasIndex = remember(refreshTick) { cache.hasIndex() }
+    val hasComplete = remember(refreshTick) { cache.hasCompleteOfflineCopy() }
     val query = entry?.query ?: className
 
     BottomSheetScaffold(
@@ -90,7 +100,11 @@ fun KijunSheet(
                 InfoChip("근거 " + entry!!.clauses.joinToString(" · ") { it.num })
             }
             if (!online) {
-                val offlineLabel = if (cache.hasCompleteOfflineCopy()) "오프라인 저장본" else "오프라인 저장본(그림 미포함)"
+                val offlineLabel = when {
+                    hasComplete -> "오프라인 저장본"
+                    hasIndex -> "오프라인 저장본(그림 미포함)"
+                    else -> "오프라인"
+                }
                 InfoChip(offlineLabel, background = colors.offlineBg, color = colors.offlineFg)
             }
         }
@@ -115,19 +129,27 @@ fun KijunSheet(
             }
         }
 
-        if (!online && !cache.hasIndex()) {
+        if (!online && !hasIndex) {
             Box(
                 Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    "인터넷에 연결된 상태에서 한 번 열어야\n오프라인에서도 볼 수 있습니다.",
-                    color = colors.textSecondary,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        "인터넷에 연결된 상태에서 한 번 열어야\n오프라인에서도 볼 수 있습니다.",
+                        color = colors.textSecondary,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    TextButton(onClick = { refreshTick++ }) {
+                        Text("다시 시도", color = colors.blueText, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         } else {
             KijunWebView(
@@ -148,14 +170,19 @@ fun KijunSheet(
  */
 internal class KijunWebViewPool(private val activityContext: Context) {
     private var webView: WebView? = null
+    @Volatile
     private var activeCache: KijunSiteCache? = null
     private var loadedSnapshotId: String? = null
     private var loadingUrl: Boolean = false
     private var pageLoaded: Boolean = false
+    private var mainFrameError: Boolean = false
+    private var acquired: Boolean = false
     private var wasEmbedded: Boolean = false
     private var currentQuery: String? = null
     private var currentColors: ElevatorColors? = null
     private var onReady: (() -> Unit)? = null
+    private var onLoadError: (() -> Unit)? = null
+    private var loadGeneration: Int = 0
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(cache: KijunSiteCache, colors: ElevatorColors): WebView {
@@ -172,10 +199,73 @@ internal class KijunWebViewPool(private val activityContext: Context) {
                     request: WebResourceRequest
                 ): WebResourceResponse? = activeCache?.intercept(request)
 
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    mainFrameError = false
+                }
+
+                override fun onReceivedError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    error: WebResourceError
+                ) {
+                    if (request.isForMainFrame) {
+                        mainFrameError = true
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    errorResponse: WebResourceResponse
+                ) {
+                    if (request.isForMainFrame && errorResponse.statusCode >= 400) {
+                        mainFrameError = true
+                    }
+                }
+
                 override fun onPageFinished(view: WebView, url: String) {
-                    loadingUrl = false
-                    pageLoaded = true
-                    applyCurrentSetup(view)
+                    if (view !== webView) return
+                    val base = activeCache?.baseUrl
+                    if (mainFrameError || !isSitePage(url, base)) {
+                        loadingUrl = false
+                        pageLoaded = false
+                        onLoadError?.invoke()
+                        return
+                    }
+                    val gen = loadGeneration
+                    val ranQuery = currentQuery
+                    val ranLight = currentColors?.light
+                    val resetFromEmbedded = ranQuery == null && wasEmbedded
+                    val setupColors = currentColors ?: colors
+                    view.evaluateJavascript(setupScript(ranQuery, setupColors, resetFromEmbedded)) { result ->
+                        if (gen != loadGeneration || view !== webView) return@evaluateJavascript
+                        loadingUrl = false
+                        if (result == "true") {
+                            pageLoaded = true
+                            view.clearHistory()
+                            if (ranQuery != null) wasEmbedded = true else if (resetFromEmbedded) wasEmbedded = false
+                            if (acquired) {
+                                // Acquire may have arrived while setupScript was running with warm-up args.
+                                if (currentQuery != ranQuery || currentColors?.light != ranLight) {
+                                    applyCurrentSetup(view)
+                                } else {
+                                    onReady?.invoke()
+                                }
+                            } else {
+                                view.onPause()
+                            }
+                        } else {
+                            pageLoaded = false
+                            onLoadError?.invoke()
+                        }
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    val errorCallback = onLoadError
+                    resetAfterRendererCrash(view)
+                    errorCallback?.invoke()
+                    return true
                 }
 
                 // 사이트 밖 링크는 외부 브라우저로
@@ -192,43 +282,57 @@ internal class KijunWebViewPool(private val activityContext: Context) {
 
     /** 첫 화면이 여유 있을 때 로컬 저장본을 미리 파싱해 두어 진입 지연을 없앤다. */
     fun warmUp(cache: KijunSiteCache, colors: ElevatorColors) {
+        if (acquired) return
         val snapshotId = cache.currentSnapshotId()
+        val prevLight = currentColors?.light
         val wv = ensureWebView(cache, colors)
-        if ((pageLoaded || loadingUrl) && loadedSnapshotId == snapshotId) return
-        pageLoaded = false
-        loadingUrl = true
-        loadedSnapshotId = snapshotId
-        wv.loadUrl(cache.baseUrl)
+        if (pageLoaded && !mainFrameError && loadedSnapshotId == snapshotId && isSitePage(wv.url, cache.baseUrl)) {
+            if (prevLight != colors.light) {
+                wv.setBackgroundColor(colors.background.toArgb())
+                wv.evaluateJavascript(themeOnlyScript(colors), null)
+            }
+            return
+        }
+        if (loadingUrl && loadedSnapshotId == snapshotId) return
+        startFreshLoad(wv, cache, snapshotId)
     }
 
     fun acquire(
         cache: KijunSiteCache,
         query: String?,
         colors: ElevatorColors,
-        onReadyCallback: () -> Unit
+        forceReload: Boolean = false,
+        onReadyCallback: () -> Unit,
+        onErrorCallback: () -> Unit
     ): WebView {
         val snapshotId = cache.currentSnapshotId()
         val wv = ensureWebView(cache, colors)
         (wv.parent as? ViewGroup)?.removeView(wv)
+        acquired = true
+        wv.onResume()
         wv.setBackgroundColor(colors.background.toArgb())
+        val switchingMode = (query != null) != wasEmbedded
         currentQuery = query
         currentColors = colors
         onReady = onReadyCallback
+        onLoadError = onErrorCallback
 
         val snapshotChanged = loadedSnapshotId != snapshotId
-        if (pageLoaded && !snapshotChanged) {
+        val validUrl = isSitePage(wv.url, cache.baseUrl)
+        if (!forceReload && pageLoaded && !mainFrameError && !snapshotChanged && validUrl) {
+            if (switchingMode) {
+                wv.clearHistory()
+            }
             applyCurrentSetup(wv)
-        } else if (!loadingUrl || snapshotChanged) {
-            pageLoaded = false
-            loadingUrl = true
-            loadedSnapshotId = snapshotId
-            wv.loadUrl(cache.baseUrl)
+        } else if (forceReload || !loadingUrl || snapshotChanged || mainFrameError || !validUrl) {
+            startFreshLoad(wv, cache, snapshotId)
         }
         return wv
     }
 
     fun update(query: String?, colors: ElevatorColors) {
         val wv = webView ?: return
+        if (!acquired) return
         wv.setBackgroundColor(colors.background.toArgb())
         val queryChanged = currentQuery != query
         val themeChanged = currentColors?.light != colors.light
@@ -243,13 +347,32 @@ internal class KijunWebViewPool(private val activityContext: Context) {
     }
 
     fun release(wv: WebView, wasQueryEmbedded: Boolean) {
-        wasEmbedded = wasQueryEmbedded
-        onReady = null
         (wv.parent as? ViewGroup)?.removeView(wv)
+        if (wv !== webView) return
+        acquired = false
+        wasEmbedded = wasQueryEmbedded
+        currentQuery = null
+        onReady = null
+        onLoadError = null
+        if (pageLoaded) {
+            wv.onPause()
+        }
+    }
+
+    fun onHostPause() {
+        webView?.onPause()
+    }
+
+    fun onHostResume() {
+        if (acquired || loadingUrl) {
+            webView?.onResume()
+        }
     }
 
     fun destroy() {
+        loadGeneration++
         onReady = null
+        onLoadError = null
         webView?.let { wv ->
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
@@ -260,17 +383,54 @@ internal class KijunWebViewPool(private val activityContext: Context) {
         loadedSnapshotId = null
         loadingUrl = false
         pageLoaded = false
+        mainFrameError = false
+        acquired = false
         wasEmbedded = false
+        currentQuery = null
+    }
+
+    private fun startFreshLoad(wv: WebView, cache: KijunSiteCache, snapshotId: String?) {
+        loadGeneration++
+        pageLoaded = false
+        loadingUrl = true
+        mainFrameError = false
+        loadedSnapshotId = snapshotId
+        wv.onResume()
+        wv.loadUrl(cache.baseUrl)
+    }
+
+    private fun resetAfterRendererCrash(deadView: WebView) {
+        loadGeneration++
+        (deadView.parent as? ViewGroup)?.removeView(deadView)
+        runCatching { deadView.destroy() }
+        if (deadView === webView) {
+            webView = null
+            loadedSnapshotId = null
+            loadingUrl = false
+            pageLoaded = false
+            mainFrameError = true
+            acquired = false
+            wasEmbedded = false
+            currentQuery = null
+            onReady = null
+            onLoadError = null
+        }
     }
 
     private fun applyCurrentSetup(view: WebView) {
         val colors = currentColors ?: return
         val query = currentQuery
         val resetFromEmbedded = query == null && wasEmbedded
-        val callback = onReady
-        view.evaluateJavascript(setupScript(query, colors, resetFromEmbedded)) {
-            if (query != null) wasEmbedded = true else if (resetFromEmbedded) wasEmbedded = false
-            callback?.invoke()
+        val gen = loadGeneration
+        view.evaluateJavascript(setupScript(query, colors, resetFromEmbedded)) { result ->
+            if (gen != loadGeneration || view !== webView) return@evaluateJavascript
+            if (result == "true") {
+                if (query != null) wasEmbedded = true else if (resetFromEmbedded) wasEmbedded = false
+                onReady?.invoke()
+            } else {
+                pageLoaded = false
+                onLoadError?.invoke()
+            }
         }
     }
 }
@@ -292,77 +452,173 @@ internal fun KijunWebView(
     val colors by rememberUpdatedState(LocalElevatorColors.current)
     val latestQuery by rememberUpdatedState(query)
     val pool = LocalKijunWebViewPool.current
-    var ready by remember { mutableStateOf(false) }
+    var retryNonce by remember { mutableIntStateOf(0) }
+    var ready by remember(retryNonce) { mutableStateOf(false) }
+    var loadError by remember(retryNonce) { mutableStateOf(false) }
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        if (pool != null) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = {
-                    val wv = pool.acquire(cache, query, colors) { ready = true }
-                    wv.visibility = if (ready) View.VISIBLE else View.INVISIBLE
-                    onWebView(wv)
-                    wv
-                },
-                update = { wv ->
-                    wv.visibility = if (ready) View.VISIBLE else View.INVISIBLE
-                    pool.update(query, colors)
-                },
-                onRelease = { wv ->
-                    onWebView(null)
-                    pool.release(wv, wasQueryEmbedded = latestQuery != null)
-                }
-            )
-        } else {
-            val bg = colors.background.toArgb()
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        tag = query
-                        setBackgroundColor(bg)
-                        visibility = View.INVISIBLE
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldInterceptRequest(
-                                view: WebView,
-                                request: WebResourceRequest
-                            ): WebResourceResponse? = cache.intercept(request)
+        key(retryNonce) {
+            if (pool != null) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = {
+                        val wv = pool.acquire(
+                            cache = cache,
+                            query = query,
+                            colors = colors,
+                            forceReload = retryNonce > 0,
+                            onReadyCallback = {
+                                loadError = false
+                                ready = true
+                            },
+                            onErrorCallback = {
+                                ready = false
+                                loadError = true
+                            }
+                        )
+                        wv.visibility = if (ready && !loadError) View.VISIBLE else View.INVISIBLE
+                        onWebView(wv)
+                        wv
+                    },
+                    update = { wv ->
+                        wv.visibility = if (ready && !loadError) View.VISIBLE else View.INVISIBLE
+                        pool.update(query, colors)
+                    },
+                    onRelease = { wv ->
+                        onWebView(null)
+                        pool.release(wv, wasQueryEmbedded = latestQuery != null)
+                    }
+                )
+            } else {
+                val bg = colors.background.toArgb()
+                var fallbackMainFrameError by remember { mutableStateOf(false) }
+                var fallbackLastLight by remember { mutableStateOf(colors.light) }
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            tag = query
+                            setBackgroundColor(bg)
+                            visibility = View.INVISIBLE
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView,
+                                    request: WebResourceRequest
+                                ): WebResourceResponse? = cache.intercept(request)
 
-                            override fun onPageFinished(view: WebView, url: String) {
-                                view.evaluateJavascript(setupScript(view.tag as String?, colors, resetFromEmbedded = false)) {
-                                    ready = true
-                                    view.visibility = View.VISIBLE
+                                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                                    fallbackMainFrameError = false
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView,
+                                    request: WebResourceRequest,
+                                    error: WebResourceError
+                                ) {
+                                    if (request.isForMainFrame) fallbackMainFrameError = true
+                                }
+
+                                override fun onReceivedHttpError(
+                                    view: WebView,
+                                    request: WebResourceRequest,
+                                    errorResponse: WebResourceResponse
+                                ) {
+                                    if (request.isForMainFrame && errorResponse.statusCode >= 400) {
+                                        fallbackMainFrameError = true
+                                    }
+                                }
+
+                                override fun onPageFinished(view: WebView, url: String) {
+                                    if (fallbackMainFrameError || !isSitePage(url, cache.baseUrl)) {
+                                        ready = false
+                                        loadError = true
+                                        return
+                                    }
+                                    view.evaluateJavascript(
+                                        setupScript(view.tag as String?, colors, resetFromEmbedded = false)
+                                    ) { result ->
+                                        if (result == "true") {
+                                            loadError = false
+                                            ready = true
+                                            view.visibility = View.VISIBLE
+                                        } else {
+                                            ready = false
+                                            loadError = true
+                                        }
+                                    }
+                                }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView,
+                                    detail: RenderProcessGoneDetail
+                                ): Boolean {
+                                    onWebView(null)
+                                    (view.parent as? ViewGroup)?.removeView(view)
+                                    runCatching { view.destroy() }
+                                    ready = false
+                                    loadError = true
+                                    return true
+                                }
+
+                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                    if (request.url.toString().startsWith(cache.baseUrl)) return false
+                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
+                                    return true
                                 }
                             }
-
-                            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                                if (request.url.toString().startsWith(cache.baseUrl)) return false
-                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
-                                return true
-                            }
+                            loadUrl(if (query == null) cache.baseUrl else cache.baseUrl + "#q=" + Uri.encode(query))
+                            onWebView(this)
                         }
-                        loadUrl(if (query == null) cache.baseUrl else cache.baseUrl + "#q=" + Uri.encode(query))
-                        onWebView(this)
+                    },
+                    update = { webView ->
+                        webView.setBackgroundColor(bg)
+                        val themeChanged = fallbackLastLight != colors.light
+                        val queryChanged = query != null && webView.tag != query
+                        if (queryChanged) {
+                            webView.tag = query
+                        }
+                        if (ready && !loadError) {
+                            if (themeChanged) {
+                                fallbackLastLight = colors.light
+                                webView.evaluateJavascript(
+                                    setupScript(query, colors, resetFromEmbedded = false),
+                                    null
+                                )
+                            } else if (queryChanged) {
+                                query?.let { webView.evaluateJavascript(searchScript(it), null) }
+                            }
+                        } else if (themeChanged) {
+                            fallbackLastLight = colors.light
+                        }
+                    },
+                    onRelease = { webView ->
+                        onWebView(null)
+                        webView.stopLoading()
+                        webView.destroy()
                     }
-                },
-                update = { webView ->
-                    webView.setBackgroundColor(bg)
-                    if (query != null && webView.tag != query) {
-                        webView.tag = query
-                        webView.evaluateJavascript(searchScript(query), null)
-                    }
-                },
-                onRelease = { webView ->
-                    onWebView(null)
-                    webView.stopLoading()
-                    webView.destroy()
-                }
-            )
+                )
+            }
         }
 
-        if (!ready) {
+        if (loadError) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(horizontal = 24.dp)
+            ) {
+                Text(
+                    "검사기준 페이지를 불러오지 못했습니다.",
+                    color = colors.textSecondary,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center
+                )
+                TextButton(onClick = { retryNonce++ }) {
+                    Text("다시 시도", color = colors.blueText, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        } else if (!ready) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -378,10 +634,15 @@ internal fun KijunWebView(
     }
 }
 
-private fun setupScript(query: String?, colors: ElevatorColors, resetFromEmbedded: Boolean): String {
-    fun Color.cssHex() = "#" + (toArgb() and 0xFFFFFF).toString(16).padStart(6, '0')
+private fun isSitePage(url: String?, base: String?): Boolean {
+    if (url.isNullOrBlank() || base.isNullOrBlank()) return false
+    val stripped = url.substringBefore('#').substringBefore('?')
+    return stripped.startsWith(base)
+}
 
-    val theme = JSONObject()
+private fun themeJson(colors: ElevatorColors): JSONObject {
+    fun Color.cssHex() = "#" + (toArgb() and 0xFFFFFF).toString(16).padStart(6, '0')
+    return JSONObject()
         .put("theme", if (colors.light) "light" else "dark")
         .put("bg", colors.background.cssHex())
         .put("surface", colors.surface.cssHex())
@@ -390,6 +651,13 @@ private fun setupScript(query: String?, colors: ElevatorColors, resetFromEmbedde
         .put("line", colors.outline.cssHex())
         .put("accent", colors.blue.cssHex())
         .put("accentSoft", colors.blueSoft.cssHex())
+}
+
+private fun themeOnlyScript(colors: ElevatorColors): String =
+    "(function () { if (window.KIJUN) window.KIJUN.setTheme(${themeJson(colors)}); })();"
+
+private fun setupScript(query: String?, colors: ElevatorColors, resetFromEmbedded: Boolean): String {
+    val theme = themeJson(colors)
 
     val modeScript = if (query != null) {
         """
@@ -422,12 +690,21 @@ private fun setupScript(query: String?, colors: ElevatorColors, resetFromEmbedde
     return """
         (function () {
           var k = window.KIJUN;
-          if (!k) return;
+          if (!k) return false;
           k.setTheme($theme);
           $modeScript
+          return true;
         })();
     """.trimIndent()
 }
 
-private fun searchScript(query: String): String =
-    "window.KIJUN && window.KIJUN.search(${JSONObject.quote(query)}, 20);"
+private fun searchScript(query: String): String = """
+    (function () {
+      var k = window.KIJUN;
+      if (!k) return;
+      var lb = document.querySelector('[data-lbclose]');
+      if (lb) lb.click();
+      k.search(${JSONObject.quote(query)}, 20);
+      window.scrollTo(0, 0);
+    })();
+""".trimIndent()

@@ -55,8 +55,9 @@ internal class GitHubAppUpdate(private val context: Context) {
         val hash = json.getString("sha256")
         require(json.getString("applicationId") == context.packageName)
         require(version in 1..Int.MAX_VALUE.toLong() && size in 1..MAX_APK_SIZE && SHA_256.matches(hash))
+        val notes = if (json.isNull("notes")) "" else json.optString("notes").take(300)
         if (version <= BuildConfig.VERSION_CODE) null
-        else AppRelease(version, size, hash, json.optString("notes").take(300))
+        else AppRelease(version, size, hash, notes)
     }
 
     suspend fun install(release: AppRelease, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {

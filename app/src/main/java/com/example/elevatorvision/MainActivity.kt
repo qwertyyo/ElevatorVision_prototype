@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
@@ -19,6 +21,9 @@ import com.example.elevatorvision.ui.KijunWebViewPool
 import com.example.elevatorvision.ui.LocalKijunWebViewPool
 import com.example.elevatorvision.ui.theme.ElevatorVisionTheme
 import com.example.elevatorvision.ui.theme.LocalElevatorColors
+import com.example.elevatorvision.update.AppUpdateDialog
+import com.example.elevatorvision.update.AppUpdateFooter
+import com.example.elevatorvision.update.rememberAppUpdateController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -55,6 +60,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::kijunWebViewPool.isInitialized) {
+            kijunWebViewPool.onHostResume()
+        }
+    }
+
+    override fun onPause() {
+        if (::kijunWebViewPool.isInitialized) {
+            kijunWebViewPool.onHostPause()
+        }
+        super.onPause()
+    }
+
     override fun onDestroy() {
         if (::kijunWebViewPool.isInitialized) {
             kijunWebViewPool.destroy()
@@ -73,10 +92,36 @@ private sealed class Screen {
     data class StorageDetail(val sessionId: String) : Screen()
 }
 
+private val ScreenStackSaver = listSaver<List<Screen>, String>(
+    save = { stack ->
+        stack.map { screen ->
+            when (screen) {
+                Screen.Home -> "home"
+                Screen.Camera -> "camera"
+                Screen.Search -> "search"
+                Screen.Storage -> "storage"
+                is Screen.StorageDetail -> "detail:${screen.sessionId}"
+            }
+        }
+    },
+    restore = { saved ->
+        saved.mapNotNull { token ->
+            when {
+                token == "home" -> Screen.Home
+                token == "camera" -> Screen.Camera
+                token == "search" -> Screen.Search
+                token == "storage" -> Screen.Storage
+                token.startsWith("detail:") -> Screen.StorageDetail(token.removePrefix("detail:"))
+                else -> null
+            }
+        }.ifEmpty { listOf(Screen.Home) }
+    }
+)
+
 @Composable
 private fun AppRoot(onToggleTheme: () -> Unit) {
     // 저장소는 첫 화면에서도, 촬영 화면에서도 들어가므로 뒤로가기는 들어온 순서대로 되돌린다
-    var stack by remember { mutableStateOf(listOf<Screen>(Screen.Home)) }
+    var stack by rememberSaveable(stateSaver = ScreenStackSaver) { mutableStateOf(listOf<Screen>(Screen.Home)) }
     fun push(s: Screen) { stack = stack + s }
     fun pop() { if (stack.size > 1) stack = stack.dropLast(1) }
 
@@ -87,6 +132,8 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
     val webViewPool = LocalKijunWebViewPool.current
     val colors = LocalElevatorColors.current
     val scope = rememberCoroutineScope()
+    val updateController = rememberAppUpdateController()
+
     fun idleKijunStatus(): KijunStatus = when {
         cache.hasCompleteOfflineCopy() -> KijunStatus.SAVED
         cache.hasIndex() -> KijunStatus.PARTIAL
@@ -104,10 +151,16 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
         }
         kijunStatus = KijunStatus.UPDATING
         progressFlow.value = null
+        var completedNormally = false
         val fresh = try {
-            cache.prefetchAll(manual) { progressFlow.value = it }
+            cache.prefetchAll(manual) { progressFlow.value = it }.also {
+                completedNormally = true
+            }
         } finally {
             progressFlow.value = null
+            if (!completedNormally) {
+                kijunStatus = idleKijunStatus()
+            }
         }
         kijunStatus = if (fresh) KijunStatus.LATEST else idleKijunStatus()
         if (manual) {
@@ -121,15 +174,17 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
         if (cache.canAutoUpdate()) updateOfflineCopy(manual = false)
     }
 
-    LaunchedEffect(stack.last()) {
-        if (stack.last() == Screen.Home && kijunStatus == KijunStatus.NONE) {
+    val onHome = stack.last() == Screen.Home
+
+    LaunchedEffect(onHome) {
+        if (onHome && kijunStatus == KijunStatus.NONE) {
             kijunStatus = idleKijunStatus()
         }
     }
 
-    // 로컬 저장본이 준비돼 있으면 첫 화면에서 WebView를 미리 띄워 두어 진입 지연을 없앤다.
-    LaunchedEffect(kijunStatus, colors.light) {
-        if (kijunStatus != KijunStatus.UPDATING && cache.hasIndex()) {
+    // 로컬 저장본이 준비돼 있고 첫 화면에 머무를 때만 WebView를 미리 파싱해 두어 진입 지연을 없앤다.
+    LaunchedEffect(onHome, kijunStatus, colors.light) {
+        if (onHome && kijunStatus != KijunStatus.UPDATING && cache.hasIndex()) {
             webViewPool?.warmUp(cache, colors)
         }
     }
@@ -145,7 +200,14 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
             onStartLive = { push(Screen.Camera) },
             onOpenSearch = { push(Screen.Search) },
             onOpenStorage = { push(Screen.Storage) },
-            onOpenSession = { id -> push(Screen.StorageDetail(id)) }
+            onOpenSession = { id -> push(Screen.StorageDetail(id)) },
+            updateControl = { modifier ->
+                AppUpdateFooter(
+                    state = updateController.uiState,
+                    onUpdateClick = { updateController.startUpdate(null) },
+                    modifier = modifier
+                )
+            }
         )
         Screen.Camera -> CameraScreen(
             onBack = { pop() },
@@ -159,6 +221,14 @@ private fun AppRoot(onToggleTheme: () -> Unit) {
         is Screen.StorageDetail -> StorageDetailScreen(
             sessionId = s.sessionId,
             onBack = { pop() }
+        )
+    }
+
+    if (onHome) {
+        AppUpdateDialog(
+            release = updateController.startupDialogRelease,
+            onConfirm = { release -> updateController.startUpdate(release) },
+            onDismiss = { release -> updateController.dismissStartupDialog(release) }
         )
     }
 }

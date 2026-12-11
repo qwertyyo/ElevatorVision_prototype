@@ -7,7 +7,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -32,11 +31,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.elevatorvision.kijun.KijunDownloadProgress
 import com.example.elevatorvision.ui.theme.LocalElevatorColors
-import com.example.elevatorvision.update.AppUpdateControl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -61,7 +60,8 @@ fun HomeScreen(
     onStartLive: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenStorage: () -> Unit,
-    onOpenSession: (String) -> Unit
+    onOpenSession: (String) -> Unit,
+    updateControl: @Composable (Modifier) -> Unit = {}
 ) {
     val colors = LocalElevatorColors.current
     val context = LocalContext.current
@@ -115,9 +115,23 @@ fun HomeScreen(
                     }
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("ElevatorVision", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
-                        Text("한국승강기안전공단", color = colors.textSecondary, fontSize = 12.sp)
+                        Text(
+                            "ElevatorVision",
+                            color = colors.textPrimary,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "한국승강기안전공단",
+                            color = colors.textSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
+                    Spacer(Modifier.width(8.dp))
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
@@ -291,6 +305,7 @@ fun HomeScreen(
                                 }
                             }
                         }
+                        Spacer(Modifier.width(12.dp))
                         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.textSecondary)
                     }
                 }
@@ -348,7 +363,14 @@ fun HomeScreen(
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(partsSummary(s.detections), color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text(
+                                    partsSummary(s.detections),
+                                    color = colors.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 Text("${fmt.format(Date(s.timestamp))} · 부품 ${s.detections.size}건", color = colors.textSecondary, fontSize = 12.sp)
                             }
                         }
@@ -360,7 +382,7 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .padding(top = 28.dp)
             ) {
-                AppUpdateControl(Modifier.fillMaxWidth())
+                updateControl(Modifier.fillMaxWidth())
                 Row(Modifier.fillMaxWidth()) {
                     Text("KoELSA · Korea Elevator Safety Agency", color = colors.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
                     Text("v${BuildConfig.VERSION_NAME}", color = colors.textSecondary, fontSize = 12.sp)

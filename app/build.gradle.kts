@@ -16,7 +16,7 @@ android {
         applicationId = "com.example.elevatorvision.v2"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
+        versionCode = 19
         versionName = "2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -72,5 +72,4 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraX")
     implementation("androidx.camera:camera-view:$cameraX")
     implementation("com.google.ai.edge.litert:litert:1.4.1")
-    implementation("androidx.compose.material:material-icons-extended:1.7.0")
 }

@@ -9,6 +9,7 @@ import android.webkit.WebResourceResponse
 import com.example.elevatorvision.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -27,12 +28,13 @@ import java.io.FilterInputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 
 data class KijunDownloadProgress(val completed: Int, val total: Int) {
@@ -78,8 +80,19 @@ class KijunSiteCache(context: Context) {
         val url = request.url.toString()
         // Use the device's built-in Korean system font instead of downloading/parsing ~9 MB of
         // unsubsetted Google TTF files on every WebView open.
-        if (store.isBlockedExternalFont(url)) {
-            return WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(ByteArray(0)))
+        when (store.externalFontKind(url)) {
+            ExternalFontKind.STYLESHEET ->
+                return WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(ByteArray(0)))
+            ExternalFontKind.BINARY ->
+                return WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    404,
+                    "Not Found",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0))
+                )
+            null -> Unit
         }
         val (file, stream) = store.openForRequest(url, isOnline()) ?: return null
         return response(file, stream)
@@ -163,6 +176,8 @@ internal class KijunOfflineStore(
         currentSnapshot()?.name
     }
 
+    fun externalFontKind(url: String): ExternalFontKind? = resources.externalFontKind(url)
+
     fun isBlockedExternalFont(url: String): Boolean = resources.isBlockedExternalFont(url)
 
     fun openForRequest(url: String, online: Boolean): Pair<File, InputStream>? {
@@ -206,21 +221,42 @@ internal class KijunOfflineStore(
         }
     }
 
+    private enum class FastPathDocState {
+        UNCHANGED,
+        UPDATED_IN_PENDING
+    }
+
+    private enum class FastPathOutcome {
+        UP_TO_DATE,
+        CHANGED,
+        FALLBACK,
+        FAILED
+    }
+
+    private class BatchFailedException(val failed: KijunResource) : Exception("Failed to fetch ${failed.path}")
+
     private suspend fun updateSnapshot(
         manual: Boolean,
         onProgress: (KijunDownloadProgress) -> Unit
     ): Boolean {
         val previous = synchronized(snapshotLock) { currentSnapshot() }
         val documents = DOCUMENTS.map(resources::siteFile)
-        if (downloadBatch(documents, previous) == null) return false
 
-        // Fast path: if documents did not change and the active snapshot already carries the
-        // current completeness marker, skip reading/parsing the 10 MB index.html JSON on startup.
-        if (!manual && previous != null &&
-            File(previous, COMPLETE_MARKER).isFile &&
-            documents.all { sameDocument(it.path, previous) }
-        ) {
-            return true
+        // Zero-copy fast path: when an auto-sync finds a verified snapshot with the current
+        // completeness marker, revalidate only the 3 top-level documents against `previous`
+        // without copying unchanged 304 files into `pending/` or parsing the 10 MB index.html.
+        var documentsReadyInPending = false
+        if (!manual && previous != null && File(previous, COMPLETE_MARKER).isFile) {
+            when (fastPathRevalidateDocuments(documents, previous)) {
+                FastPathOutcome.UP_TO_DATE -> return true
+                FastPathOutcome.FAILED -> return false
+                FastPathOutcome.CHANGED -> documentsReadyInPending = true
+                FastPathOutcome.FALLBACK -> Unit
+            }
+        }
+
+        if (!documentsReadyInPending) {
+            if (downloadBatch(documents, previous) == null) return false
         }
 
         val indexResources = resources.fromIndex(File(pending, INDEX).readText())
@@ -229,47 +265,226 @@ internal class KijunOfflineStore(
             snapshotHasAllRequired(previous, indexResources)
         ) {
             writeAtomically(File(previous, COMPLETE_MARKER), COMPLETE_VERSION)
+            pending.deleteRecursively()
             return true
         }
 
         val seen = documents.toMutableSet()
-        val expectedRequired = documents.toMutableSet()
-        var batch = indexResources - seen
-        val completed = AtomicInteger(documents.size)
-        val total = AtomicInteger(documents.size + batch.size)
-        onProgress(KijunDownloadProgress(completed.get(), total.get()))
+        val pendingResources = indexResources - seen
+        var cssBatch = pendingResources.filterTo(mutableSetOf()) { it.path.endsWith(".css", ignoreCase = true) }
+        val assetQueue = pendingResources.filterTo(mutableSetOf()) { !it.path.endsWith(".css", ignoreCase = true) }
+        val tracker = ProgressTracker(
+            initialCompleted = documents.size,
+            initialTotal = documents.size + cssBatch.size + assetQueue.size,
+            onProgress = onProgress
+        )
+        tracker.emitInitial()
 
-        while (batch.isNotEmpty()) {
-            val succeeded = downloadBatch(batch, previous, completed, total, onProgress) ?: return false
-            seen += batch
-            expectedRequired += batch.filterNot { it.optional }
-            val nextBatch = succeeded
-                .filter { it.path.endsWith(".css", ignoreCase = true) }
+        // Download stylesheets first so font/import dependencies are added to the total up front.
+        while (cssBatch.isNotEmpty()) {
+            val succeeded = downloadBatch(cssBatch, previous, tracker) ?: return false
+            seen += cssBatch
+            val discovered = succeeded
                 .flatMapTo(mutableSetOf()) { sheet ->
-                    val css = File(pending, sheet.path).readText()
-                    resources.fromStylesheet(sheet, css).map { child ->
-                        if (sheet.optional) child.copy(optional = true) else child
-                    }
+                    resources.fromStylesheet(sheet, File(pending, sheet.path).readText())
                 }
                 .minus(seen)
-            if (nextBatch.isNotEmpty()) {
-                total.addAndGet(nextBatch.size)
-                onProgress(KijunDownloadProgress(completed.get(), total.get()))
+                .minus(assetQueue)
+            if (discovered.isNotEmpty()) {
+                tracker.addTotal(discovered.size)
             }
-            batch = nextBatch
+            val nextCss = mutableSetOf<KijunResource>()
+            for (item in discovered) {
+                if (item.path.endsWith(".css", ignoreCase = true)) {
+                    nextCss += item
+                } else {
+                    assetQueue += item
+                }
+            }
+            cssBatch = nextCss
         }
 
-        check(expectedRequired.all { usable(File(pending, it.path)) })
+        val assets = assetQueue - seen
+        if (assets.isNotEmpty()) {
+            if (downloadBatch(assets, previous, tracker) == null) return false
+            seen += assets
+        }
+
+        check(seen.all { usable(File(pending, it.path)) })
+        prunePending(seen.mapTo(mutableSetOf()) { it.path })
         writeAtomically(File(pending, COMPLETE_MARKER), COMPLETE_VERSION)
         publishSnapshot()
-        onProgress(KijunDownloadProgress(total.get(), total.get()))
+        cleanupLegacyRootFiles()
+        tracker.finish()
         return true
+    }
+
+    private suspend fun fastPathRevalidateDocuments(
+        documents: List<KijunResource>,
+        previous: File
+    ): FastPathOutcome {
+        if (!documents.all { usable(File(previous, it.path)) }) {
+            return FastPathOutcome.FALLBACK
+        }
+        val failed = AtomicReference<KijunResource?>(null)
+        val states = try {
+            coroutineScope {
+                documents.map { doc ->
+                    async {
+                        ensureActive()
+                        val state = revalidateDocumentWithRetry(doc, previous)
+                        if (state == null) {
+                            failed.compareAndSet(null, doc)
+                            throw BatchFailedException(doc)
+                        }
+                        doc to state
+                    }
+                }.awaitAll()
+            }
+        } catch (e: BatchFailedException) {
+            val first = failed.get() ?: e.failed
+            logWarning("Fast-path check failed (${first.path})", null)
+            return FastPathOutcome.FAILED
+        }
+
+        val allSameContent = states.all { (doc, state) ->
+            state == FastPathDocState.UNCHANGED || sameDocument(doc.path, previous)
+        }
+        if (allSameContent) {
+            // Propagate any fresh ETags received via 200 OK with identical bytes so future startups hit 304.
+            for ((doc, state) in states) {
+                if (state == FastPathDocState.UPDATED_IN_PENDING) {
+                    val freshEtag = readValidEtag(etagFile(pending, doc))
+                    if (freshEtag != null) {
+                        writeAtomically(etagFile(previous, doc), freshEtag)
+                    }
+                }
+            }
+            if (pending.exists()) pending.deleteRecursively()
+            return FastPathOutcome.UP_TO_DATE
+        }
+
+        // At least one document changed: copy the unchanged 304 documents locally into `pending/`.
+        for ((doc, state) in states) {
+            if (state == FastPathDocState.UNCHANGED) {
+                copyFromSnapshotToPending(previous, doc)
+            }
+        }
+        return FastPathOutcome.CHANGED
+    }
+
+    private suspend fun revalidateDocumentWithRetry(
+        doc: KijunResource,
+        previous: File
+    ): FastPathDocState? {
+        val attempts = retryBackoffMs.size + 1
+        for (attempt in 0 until attempts) {
+            currentCoroutineContext().ensureActive()
+            val (result, state) = revalidateDocument(doc, previous)
+            when (result) {
+                FetchResult.OK -> return state
+                FetchResult.PERMANENT -> return null
+                FetchResult.RETRYABLE -> {
+                    if (attempt < retryBackoffMs.size) {
+                        delay(retryBackoffMs[attempt])
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private suspend fun revalidateDocument(
+        doc: KijunResource,
+        previous: File
+    ): Pair<FetchResult, FastPathDocState?> {
+        val job = currentCoroutineContext()[Job]
+        val activeConn = AtomicReference<HttpURLConnection?>()
+        val handle = job?.invokeOnCompletion { activeConn.getAndSet(null)?.disconnect() }
+        return try {
+            synchronized(locks.computeIfAbsent(doc.path) { Any() }) {
+                revalidateDocumentLocked(doc, previous, activeConn) { job?.isCancelled == true }
+            }
+        } finally {
+            handle?.dispose()
+        }
+    }
+
+    private fun revalidateDocumentLocked(
+        doc: KijunResource,
+        previous: File,
+        activeConn: AtomicReference<HttpURLConnection?>,
+        isCancelled: () -> Boolean
+    ): Pair<FetchResult, FastPathDocState?> {
+        if (isCancelled()) throw CancellationException()
+        val prevFile = File(previous, doc.path)
+        if (!usable(prevFile)) return FetchResult.RETRYABLE to null
+        val prevEtagFile = etagFile(previous, doc)
+        val prevEtag = readValidEtag(prevEtagFile)
+        val destFile = File(pending, doc.path)
+        val destEtagFile = etagFile(pending, doc)
+        val temp = File(destFile.parentFile, destFile.name + ".part")
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConnection(doc.url, prevEtag)
+            activeConn.set(conn)
+            if (isCancelled()) throw CancellationException()
+            when (val code = conn.responseCode) {
+                HttpURLConnection.HTTP_NOT_MODIFIED -> {
+                    val freshEtag = sanitizeEtag(conn.getHeaderField("ETag"))
+                    if (freshEtag != null && freshEtag != prevEtag) {
+                        writeAtomically(prevEtagFile, freshEtag)
+                    }
+                    FetchResult.OK to FastPathDocState.UNCHANGED
+                }
+                HttpURLConnection.HTTP_OK -> {
+                    destFile.parentFile?.mkdirs()
+                    val downloaded = downloadResponseToTemp(conn, doc, temp, isCancelled)
+                    if (downloaded != FetchResult.OK) return downloaded to null
+                    install(temp, destFile, destEtagFile, sanitizeEtag(conn.getHeaderField("ETag")))
+                    FetchResult.OK to FastPathDocState.UPDATED_IN_PENDING
+                }
+                HttpURLConnection.HTTP_CLIENT_TIMEOUT, 429, in 500..599 -> {
+                    logWarning("HTTP $code for ${doc.path} (retryable)", null)
+                    FetchResult.RETRYABLE to null
+                }
+                else -> {
+                    logWarning("HTTP $code for ${doc.path}", null)
+                    FetchResult.PERMANENT to null
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isCancelled()) throw CancellationException("Revalidation cancelled for ${doc.path}", e)
+            logWarning("Revalidation failed: ${doc.path} (${e.javaClass.simpleName}: ${e.message})", e)
+            FetchResult.RETRYABLE to null
+        } finally {
+            activeConn.compareAndSet(conn, null)
+            conn?.disconnect()
+            temp.delete()
+        }
+    }
+
+    private fun copyFromSnapshotToPending(previous: File, resource: KijunResource) {
+        synchronized(locks.computeIfAbsent(resource.path) { Any() }) {
+            val source = File(previous, resource.path)
+            val dest = File(pending, resource.path)
+            val temp = File(dest.parentFile, dest.name + ".part")
+            try {
+                dest.parentFile?.mkdirs()
+                Files.copy(source.toPath(), temp.toPath(), REPLACE_EXISTING)
+                install(temp, dest, etagFile(pending, resource), readValidEtag(etagFile(previous, resource)))
+            } finally {
+                temp.delete()
+            }
+        }
     }
 
     private fun snapshotHasAllRequired(snapshot: File, indexResources: Set<KijunResource>): Boolean =
         runCatching {
             val checked = mutableSetOf<KijunResource>()
-            var batch = indexResources.filterTo(mutableSetOf()) { !it.optional }
+            var batch = indexResources.toMutableSet()
             while (batch.isNotEmpty()) {
                 if (!batch.all { usable(File(snapshot, it.path)) }) return@runCatching false
                 checked += batch
@@ -278,7 +493,7 @@ internal class KijunOfflineStore(
                     .flatMapTo(mutableSetOf()) { sheet ->
                         resources.fromStylesheet(sheet, File(snapshot, sheet.path).readText())
                     }
-                    .filterTo(mutableSetOf()) { !it.optional && it !in checked }
+                    .filterTo(mutableSetOf()) { it !in checked }
             }
             true
         }.getOrDefault(false)
@@ -292,44 +507,35 @@ internal class KijunOfflineStore(
     private suspend fun downloadBatch(
         batch: Collection<KijunResource>,
         previous: File?,
-        completed: AtomicInteger? = null,
-        total: AtomicInteger? = null,
-        onProgress: ((KijunDownloadProgress) -> Unit)? = null
-    ): Set<KijunResource>? = coroutineScope {
-        val permits = Semaphore(8)
-        val results = batch.map { resource ->
-            async {
-                permits.withPermit {
-                    ensureActive()
-                    val ok = fetchWithRetry(resource, pending, previous)
-                    if (completed != null && total != null && onProgress != null) {
-                        onProgress(KijunDownloadProgress(completed.incrementAndGet(), total.get()))
+        tracker: ProgressTracker? = null
+    ): Set<KijunResource>? {
+        val failed = AtomicReference<KijunResource?>(null)
+        return try {
+            coroutineScope {
+                val permits = Semaphore(8)
+                batch.map { resource ->
+                    async {
+                        permits.withPermit {
+                            ensureActive()
+                            val ok = fetchWithRetry(resource, pending, previous)
+                            if (!ok) {
+                                failed.compareAndSet(null, resource)
+                                throw BatchFailedException(resource)
+                            }
+                            tracker?.onItemCompleted()
+                            resource
+                        }
                     }
-                    resource to ok
-                }
+                }.awaitAll().toSet()
             }
-        }.awaitAll()
-
-        val failedRequired = results.filter { (res, ok) -> !ok && !res.optional }.map { it.first }
-        if (failedRequired.isNotEmpty()) {
+        } catch (e: BatchFailedException) {
+            val first = failed.get() ?: e.failed
             logWarning(
-                "Required resources failed (${failedRequired.size}/${batch.size}): " +
-                    failedRequired.take(5).joinToString { it.path },
+                "Required resource failed (${first.path}); aborting batch of ${batch.size}",
                 null
             )
-            return@coroutineScope null
+            null
         }
-
-        val failedOptional = results.filter { (res, ok) -> !ok && res.optional }.map { it.first }
-        if (failedOptional.isNotEmpty()) {
-            logWarning(
-                "Optional external resources skipped (${failedOptional.size}): " +
-                    failedOptional.take(3).joinToString { it.path },
-                null
-            )
-        }
-
-        results.filter { it.second }.mapTo(mutableSetOf()) { it.first }
     }
 
     private suspend fun fetchWithRetry(
@@ -337,10 +543,18 @@ internal class KijunOfflineStore(
         destination: File,
         previous: File?
     ): Boolean {
+        val job = currentCoroutineContext()[Job]
         val attempts = retryBackoffMs.size + 1
         for (attempt in 0 until attempts) {
             currentCoroutineContext().ensureActive()
-            when (fetch(resource, destination, previous)) {
+            val activeConn = AtomicReference<HttpURLConnection?>()
+            val handle = job?.invokeOnCompletion { activeConn.getAndSet(null)?.disconnect() }
+            val result = try {
+                fetch(resource, destination, previous, activeConn) { job?.isCancelled == true }
+            } finally {
+                handle?.dispose()
+            }
+            when (result) {
                 FetchResult.OK -> return true
                 FetchResult.PERMANENT -> return false
                 FetchResult.RETRYABLE -> {
@@ -353,6 +567,40 @@ internal class KijunOfflineStore(
         return false
     }
 
+    /** Removes stale files and old metadata from `pending/` so failed prior syncs never leak. */
+    private fun prunePending(expectedPaths: Set<String>) {
+        if (!pending.isDirectory) return
+        val metaDir = File(pending, ".meta")
+        pending.walkBottomUp().forEach { entry ->
+            if (entry == pending) return@forEach
+            if (entry.isDirectory) {
+                if (entry.list().isNullOrEmpty()) {
+                    entry.delete()
+                }
+                return@forEach
+            }
+            val rel = entry.relativeTo(pending).invariantSeparatorsPath
+            val keep = if (entry.toPath().startsWith(metaDir.toPath())) {
+                val metaRel = entry.relativeTo(metaDir).invariantSeparatorsPath
+                metaRel.endsWith(".etag") && metaRel.removeSuffix(".etag") in expectedPaths
+            } else {
+                rel in expectedPaths
+            }
+            if (!keep) {
+                entry.delete()
+            }
+        }
+    }
+
+    /** Deletes legacy online-fallback files directly under `root/` once a snapshot is active. */
+    private fun cleanupLegacyRootFiles() {
+        root.listFiles()?.forEach { child ->
+            if (child != snapshots) {
+                runCatching { child.deleteRecursively() }
+            }
+        }
+    }
+
     /** A failed refresh leaves the active copy available and retains downloaded files for a retry. */
     private fun publishSnapshot() {
         val next = File(snapshots, "offline-${UUID.randomUUID()}")
@@ -362,7 +610,7 @@ internal class KijunOfflineStore(
                 writeAtomically(active, next.name)
             }
         } catch (e: Exception) {
-            move(next, pending)
+            runCatching { move(next, pending) }.onFailure { rollbackError -> e.addSuppressed(rollbackError) }
             throw e
         }
         snapshots.listFiles()?.filter { it != next && SNAPSHOT_NAME.matches(it.name) }
@@ -375,12 +623,25 @@ internal class KijunOfflineStore(
         return File(snapshots, name).takeIf { usable(File(it, INDEX)) }
     }
 
-    private fun fetch(resource: KijunResource, destination: File, previous: File?): FetchResult =
+    private fun fetch(
+        resource: KijunResource,
+        destination: File,
+        previous: File?,
+        activeConn: AtomicReference<HttpURLConnection?>? = null,
+        isCancelled: () -> Boolean = { false }
+    ): FetchResult =
         synchronized(locks.computeIfAbsent(resource.path) { Any() }) {
-            fetchLocked(resource, destination, previous)
+            fetchLocked(resource, destination, previous, activeConn, isCancelled)
         }
 
-    private fun fetchLocked(resource: KijunResource, destination: File, previous: File?): FetchResult {
+    private fun fetchLocked(
+        resource: KijunResource,
+        destination: File,
+        previous: File?,
+        activeConn: AtomicReference<HttpURLConnection?>?,
+        isCancelled: () -> Boolean
+    ): FetchResult {
+        if (isCancelled()) throw CancellationException()
         val file = File(destination, resource.path)
         val etagFile = etagFile(destination, resource)
         val sourceRoot = listOfNotNull(destination, previous, root)
@@ -389,36 +650,28 @@ internal class KijunOfflineStore(
         val temp = File(file.parentFile, file.name + ".part")
         var conn: HttpURLConnection? = null
         return try {
-            val etag = sourceRoot?.let { etagFile(it, resource) }?.takeIf { it.isFile }?.readText()
-            conn = connect(resource.url).apply {
-                connectTimeout = 8_000
-                readTimeout = 20_000
-                setRequestProperty("Accept-Encoding", "gzip")
-                if (!etag.isNullOrEmpty()) setRequestProperty("If-None-Match", etag)
-            }
+            val etag = sourceRoot?.let { readValidEtag(etagFile(it, resource)) }
+            conn = openConnection(resource.url, etag)
+            activeConn?.set(conn)
+            if (isCancelled()) throw CancellationException()
             when (val code = conn.responseCode) {
                 HttpURLConnection.HTTP_NOT_MODIFIED -> {
                     if (source == null || !usable(source)) return FetchResult.RETRYABLE
+                    val freshEtag = sanitizeEtag(conn.getHeaderField("ETag")) ?: etag
                     if (source != file) {
                         file.parentFile?.mkdirs()
                         Files.copy(source.toPath(), temp.toPath(), REPLACE_EXISTING)
-                        install(temp, file, etagFile, etag)
+                        install(temp, file, etagFile, freshEtag)
+                    } else if (freshEtag != null && freshEtag != etag) {
+                        writeAtomically(etagFile, freshEtag)
                     }
                     FetchResult.OK
                 }
                 HttpURLConnection.HTTP_OK -> {
                     file.parentFile?.mkdirs()
-                    val gzipped = conn.contentEncoding.equals("gzip", ignoreCase = true)
-                    val wire = CountingInputStream(conn.inputStream)
-                    val decoded: InputStream = if (gzipped) GZIPInputStream(wire) else wire
-                    val decodedLength = decoded.use { input ->
-                        temp.outputStream().use { input.copyTo(it, IO_BUFFER_SIZE) }
-                    }
-                    val expected = conn.contentLengthLong
-                    if (decodedLength == 0L || (expected >= 0L && wire.bytesRead != expected)) {
-                        return FetchResult.RETRYABLE
-                    }
-                    install(temp, file, etagFile, conn.getHeaderField("ETag"))
+                    val downloaded = downloadResponseToTemp(conn, resource, temp, isCancelled)
+                    if (downloaded != FetchResult.OK) return downloaded
+                    install(temp, file, etagFile, sanitizeEtag(conn.getHeaderField("ETag")))
                     FetchResult.OK
                 }
                 HttpURLConnection.HTTP_CLIENT_TIMEOUT, 429, in 500..599 -> {
@@ -430,13 +683,83 @@ internal class KijunOfflineStore(
                     FetchResult.PERMANENT
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            logWarning("Download failed: ${resource.path} (${e.javaClass.simpleName})", null)
+            if (isCancelled()) throw CancellationException("Download cancelled for ${resource.path}", e)
+            logWarning("Download failed: ${resource.path} (${e.javaClass.simpleName}: ${e.message})", e)
             FetchResult.RETRYABLE
         } finally {
+            activeConn?.compareAndSet(conn, null)
             conn?.disconnect()
             temp.delete()
         }
+    }
+
+    private fun openConnection(url: URI, etag: String?): HttpURLConnection =
+        connect(url).apply {
+            connectTimeout = 8_000
+            readTimeout = 20_000
+            setRequestProperty("Accept-Encoding", "gzip")
+            if (!etag.isNullOrEmpty()) setRequestProperty("If-None-Match", etag)
+        }
+
+    private fun downloadResponseToTemp(
+        conn: HttpURLConnection,
+        resource: KijunResource,
+        temp: File,
+        isCancelled: () -> Boolean
+    ): FetchResult {
+        val encoding = conn.contentEncoding?.trim()?.lowercase()
+        val wire = CountingInputStream(conn.inputStream)
+        val decodedLength = when {
+            encoding == "gzip" || encoding == "x-gzip" -> {
+                wire.use { raw ->
+                    GZIPInputStream(raw, IO_BUFFER_SIZE).use { gzip ->
+                        val length = copyToFile(gzip, temp, isCancelled)
+                        // Confirm EOF on the underlying wire stream (draining final chunked terminator
+                        // and rejecting corrupt trailing bytes) before closing the wrapper.
+                        if (raw.read() != -1) {
+                            logWarning("Unexpected trailing bytes after gzip stream for ${resource.path}", null)
+                            return FetchResult.RETRYABLE
+                        }
+                        length
+                    }
+                }
+            }
+            encoding.isNullOrEmpty() || encoding == "identity" -> {
+                wire.use { raw -> copyToFile(raw, temp, isCancelled) }
+            }
+            else -> {
+                runCatching { wire.close() }
+                logWarning("Unsupported Content-Encoding '$encoding' for ${resource.path}", null)
+                return FetchResult.RETRYABLE
+            }
+        }
+        val expected = conn.contentLengthLong
+        if (decodedLength == 0L || (expected >= 0L && wire.bytesRead != expected)) {
+            return FetchResult.RETRYABLE
+        }
+        return FetchResult.OK
+    }
+
+    private fun copyToFile(input: InputStream, dest: File, isCancelled: () -> Boolean): Long {
+        val buffer = ByteArray(IO_BUFFER_SIZE)
+        var total = 0L
+        dest.outputStream().use { out ->
+            while (true) {
+                if (isCancelled() || Thread.currentThread().isInterrupted) {
+                    throw CancellationException()
+                }
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (count > 0) {
+                    out.write(buffer, 0, count)
+                    total += count
+                }
+            }
+        }
+        return total
     }
 
     private fun install(temp: File, file: File, etagFile: File, etag: String?) {
@@ -457,8 +780,49 @@ internal class KijunOfflineStore(
         }
     }
 
+    private fun readValidEtag(file: File): String? {
+        if (!file.isFile) return null
+        val raw = runCatching { file.readText() }.getOrNull()
+        val valid = sanitizeEtag(raw)
+        if (valid == null) {
+            runCatching { Files.deleteIfExists(file.toPath()) }
+        }
+        return valid
+    }
+
     private fun etagFile(directory: File, resource: KijunResource) =
         File(directory, ".meta/${resource.path}.etag")
+
+    private class ProgressTracker(
+        initialCompleted: Int,
+        initialTotal: Int,
+        private val onProgress: (KijunDownloadProgress) -> Unit
+    ) {
+        private val lock = Any()
+        private var completed = initialCompleted
+        private var total = initialTotal
+
+        fun emitInitial() = synchronized(lock) {
+            onProgress(KijunDownloadProgress(completed, total))
+        }
+
+        fun onItemCompleted() = synchronized(lock) {
+            completed++
+            if (completed > total) total = completed
+            onProgress(KijunDownloadProgress(completed, total))
+        }
+
+        fun addTotal(delta: Int) = synchronized(lock) {
+            if (delta <= 0) return@synchronized
+            total += delta
+            onProgress(KijunDownloadProgress(completed, total))
+        }
+
+        fun finish() = synchronized(lock) {
+            completed = total
+            onProgress(KijunDownloadProgress(completed, total))
+        }
+    }
 
     private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
         var bytesRead: Long = 0L
@@ -475,6 +839,12 @@ internal class KijunOfflineStore(
             if (count > 0) bytesRead += count
             return count
         }
+
+        override fun skip(n: Long): Long {
+            val skipped = super.skip(n)
+            if (skipped > 0) bytesRead += skipped
+            return skipped
+        }
     }
 
     companion object {
@@ -485,6 +855,12 @@ internal class KijunOfflineStore(
         private val DOCUMENTS = listOf(INDEX, "config.json", "release.json")
         private val SNAPSHOT_NAME = Regex("""offline-[0-9a-f-]+""")
         private val RETRY_BACKOFF_MS = longArrayOf(300L, 900L)
+
+        private fun sanitizeEtag(raw: String?): String? {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed.length > 512) return null
+            return trimmed.takeIf { value -> value.all { it in ' '..'~' } }
+        }
 
         private fun usable(file: File): Boolean = file.isFile && file.length() > 0
 
@@ -512,7 +888,11 @@ internal class KijunOfflineStore(
         }
 
         private fun move(source: File, destination: File) {
-            Files.move(source.toPath(), destination.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            try {
+                Files.move(source.toPath(), destination.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(source.toPath(), destination.toPath(), REPLACE_EXISTING)
+            }
         }
     }
 }
